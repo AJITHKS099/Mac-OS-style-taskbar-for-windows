@@ -1,0 +1,186 @@
+//! The dock: which icons it holds, how they move, and how they are drawn.
+use crate::{apps::{self, Win}, capture::Img, geom, gfx::*};
+use std::collections::HashMap;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
+
+pub struct Item { pub key: String, pub name: String, pub pinned: bool, pub wins: Vec<isize>, bounce: Option<Instant> }
+
+type Found = (String, String, Option<Img>);
+
+pub struct Dock {
+    pub items: Vec<Item>, icons: HashMap<String, Option<ID2D1Bitmap1>>, found: (Sender<Found>, Receiver<Found>),
+    pub scale: f32, pub w: f32, pub h: f32,
+    pub mouse: Option<(f32, f32)>, pub amount: f32, mx: f32,
+    names: HashMap<String, String>, pending: usize, pub drag: Option<Drag>, font: IDWriteTextFormat, shown: Vec<(f32, f32)>,
+}
+pub struct Drag { pub key: String, pub from: f32, pub moved: bool }
+
+pub const HEIGHT: f32 = 72.0; // reserved strip, in 96-dpi units
+const ICON: f32 = 44.0; const GAP: f32 = 9.0; const PAD: f32 = 9.0; const LIFT: f32 = 6.0; const MAX: f32 = 1.75;
+
+/// Pinned icons keep their place; windows attach to their icon; other open apps queue at the end
+/// in the order they appeared.
+pub fn merge(items: &mut Vec<Item>, wins: &[Win], name: impl Fn(&str) -> String) -> bool {
+    let before: Vec<(String, Vec<isize>)> = items.iter().map(|i| (i.key.clone(), i.wins.clone())).collect();
+    for i in items.iter_mut() { i.wins = wins.iter().filter(|w| w.key == i.key).map(|w| w.h).collect(); if !i.wins.is_empty() { i.bounce = None; } }
+    items.retain(|i| i.pinned || !i.wins.is_empty());
+    for w in wins {
+        match items.iter_mut().find(|i| i.key == w.key) {
+            Some(i) => if !i.wins.contains(&w.h) { i.wins.push(w.h) },
+            None => items.push(Item { key: w.key.clone(), name: name(&w.key), pinned: false, wins: vec![w.h], bounce: None }),
+        }
+    }
+    before.len() != items.len() || before.iter().zip(items.iter()).any(|(b, i)| b.0 != i.key || b.1.is_empty() != i.wins.is_empty())
+}
+
+/// Pins whose names and icons are already being fetched, so that can overlap with graphics start-up.
+pub struct Early { items: Vec<Item>, found: (Sender<Found>, Receiver<Found>), icons: HashMap<String, Option<ID2D1Bitmap1>> }
+fn icon_side(scale: f32) -> i32 { (ICON * MAX * scale).ceil() as i32 }
+pub fn early(scale: f32) -> Early {
+    let mut e = Early { items: vec![], found: channel(), icons: HashMap::new() };
+    for k in apps::load_pins() {
+        apps::look_up(&k, icon_side(scale), e.found.0.clone());
+        e.icons.insert(k.clone(), None);
+        e.items.push(Item { name: apps::stem(&k), key: k, pinned: true, wins: vec![], bounce: None });
+    }
+    e
+}
+
+impl Dock {
+    pub fn new(g: &Gfx, e: Early, w: f32, h: f32, scale: f32) -> windows::core::Result<Dock> {
+        Ok(Dock { pending: e.items.len(), items: e.items, icons: e.icons, found: e.found, scale, w, h, mouse: None, amount: 0.0, mx: w / 2.0, names: HashMap::new(), drag: None, 
+            font: g.font(windows::core::w!("Segoe UI Variable Text"), 12.5 * scale, true)?, shown: vec![] })
+    }
+
+    /// Ask for missing icons and take in the ones that arrived. True when something new can be shown.
+    pub fn gather(&mut self, g: &Gfx, wait: Duration) -> bool {
+        let side = icon_side(self.scale);
+        for i in &self.items {
+            if !self.icons.contains_key(&i.key) { self.icons.insert(i.key.clone(), None); apps::look_up(&i.key, side, self.found.0.clone()); self.pending += 1; }
+        }
+        let (until, mut news) = (Instant::now() + wait, false);
+        while self.pending > 0 {
+            let Ok((k, name, img)) = self.found.1.recv_timeout(until.saturating_duration_since(Instant::now())) else { break };
+            self.pending -= 1;
+            news = true;
+            if let Some(i) = self.items.iter_mut().find(|i| i.key == k) { i.name = name.clone(); }
+            self.names.insert(k.clone(), name);
+            self.icons.insert(k, img.and_then(|i| g.bitmap(&i).ok()));
+        }
+        news
+    }
+    pub fn update(&mut self, w: &[Win]) -> bool { let n = &self.names; merge(&mut self.items, w, |k| n.get(k).cloned().unwrap_or_else(|| apps::stem(k))) }
+
+    pub fn save(&self) { apps::save_pins(&self.items.iter().filter(|i| i.pinned).map(|i| i.key.clone()).collect::<Vec<_>>()); }
+    pub fn bounce(&mut self, key: &str) { if let Some(i) = self.items.iter_mut().find(|i| i.key == key) { i.bounce = Some(Instant::now()); } }
+
+    fn sizes(&self) -> (f32, f32) {
+        let n = self.items.len() as f32 + 1.0;
+        let fit = (self.w * 0.86 / ((ICON + GAP) * self.scale * n)).min(1.0);
+        (ICON * self.scale * fit, GAP * self.scale * fit)
+    }
+    fn layout(&self, amount: f32) -> Vec<(f32, f32)> {
+        let (s, g) = self.sizes();
+        geom::dock(self.items.len() + 1, s, g, MAX, self.w / 2.0, self.mx, amount)
+    }
+    fn floor(&self) -> f32 { self.h - (LIFT + PAD) * self.scale }
+
+    /// Which slot is at x; the last one is the dots button.
+    pub fn slot(&self, x: f32) -> Option<usize> {
+        let g = self.sizes().1 / 2.0;
+        self.layout(self.amount).iter().position(|(l, s)| x >= l - g && x < l + s + g)
+    }
+    /// Resting centre and half width of an app's icon, for windows to pour into.
+    pub fn target(&self, key: &str) -> Option<[f32; 3]> {
+        let i = self.items.iter().position(|i| i.key == key)?;
+        let (l, s) = self.layout(self.amount)[i];
+        Some([l + s * 0.2, l + s * 0.8, self.floor() - s * 0.6])
+    }
+
+    /// Region that reacts to the mouse: l,t,r,b in window pixels.
+    pub fn region(&self) -> [i32; 4] {
+        let v = self.layout(self.amount);
+        let p = PAD * self.scale;
+        let (l, r) = (v[0].0 - p, v[v.len() - 1].0 + v[v.len() - 1].1 + p);
+        let hop = if self.amount > 0.01 || self.items.iter().any(|i| i.bounce.is_some()) { self.h - ICON * self.scale * MAX - 60.0 * self.scale } else { self.h - HEIGHT * self.scale };
+        // While hovered, one size that fits the fully grown dock: changing it every frame is costly.
+        let grow = if hop < self.h - HEIGHT * self.scale { ICON * self.scale * 2.2 } else { 0.0 };
+        let v = if grow > 0.0 { self.layout(0.0) } else { v };
+        let (l, r) = if grow > 0.0 { (v[0].0 - p, v[v.len() - 1].0 + v[v.len() - 1].1 + p) } else { (l, r) };
+        [(l - grow) as i32, hop as i32, (r + grow) as i32, self.h as i32]
+    }
+
+    pub fn tick(&mut self, dt: f32) -> bool {
+        let on = self.mouse.is_some();
+        if let Some((x, _)) = self.mouse {
+            // Jump to the entry point, then glide.
+            self.mx = if self.amount < 0.02 { x } else { geom::approach(self.mx, x, 28.0, dt) };
+        }
+        self.amount = geom::approach(self.amount, on as u8 as f32, 13.0, dt);
+        if !on && self.amount < 0.004 { self.amount = 0.0; }
+        if on && self.amount > 0.996 { self.amount = 1.0; }
+        for i in &mut self.items { if i.bounce.is_some_and(|b| b.elapsed().as_secs_f32() > 6.0) { i.bounce = None; } }
+        let now = self.layout(self.amount);
+        let moved = now.len() != self.shown.len() || now.iter().zip(&self.shown).any(|(a, b)| (a.0 - b.0).abs() + (a.1 - b.1).abs() > 0.05);
+        self.shown = now;
+        moved || self.items.iter().any(|i| i.bounce.is_some())
+    }
+
+    pub fn draw(&mut self, g: &Gfx) {
+        let k = self.scale;
+        let v = self.layout(self.amount);
+        let (floor, p) = (self.floor(), PAD * k);
+        let base = self.sizes().0;
+        let last = v[v.len() - 1];
+        let bar = rect(v[0].0 - p, floor - base - p, last.0 + last.1 + p, floor + p);
+        g.round_rect(bar, 18.0 * k, color(0.10, 0.10, 0.14, 0.38), Some(color(1.0, 1.0, 1.0, 0.16)));
+        for (n, it) in self.items.iter().enumerate() {
+            let (l, s) = v[n];
+            let hop = it.bounce.map_or(0.0, |b| (b.elapsed().as_secs_f32() * std::f32::consts::PI / 0.42).sin().abs() * 20.0 * k);
+            let r = rect(l, floor - s - hop, l + s, floor - hop);
+            match self.icons.get(&it.key).and_then(|i| i.as_ref()) {
+                Some(b) => g.image(b, r, 1.0),
+                None => {
+                    g.round_rect(r, s * 0.22, color(0.35, 0.37, 0.45, 1.0), None);
+                    g.text(&it.name.chars().take(1).collect::<String>(), &self.font, r, color(1.0, 1.0, 1.0, 1.0));
+                }
+            }
+            if !it.wins.is_empty() { g.dot(l + s / 2.0, floor + p * 0.5, 1.9 * k, color(1.0, 1.0, 1.0, 0.92)); }
+        }
+        let (l, s) = last;
+        for y in 0..3 { for x in 0..3 {
+            g.dot(l + s * (0.22 + 0.28 * x as f32), floor - s * (0.22 + 0.28 * y as f32), s * 0.062, color(1.0, 1.0, 1.0, 0.95));
+        } }
+        if let (Some((x, _)), true) = (self.mouse, self.amount > 0.35) {
+            if let Some(n) = self.slot(x) {
+                let t = self.items.get(n).map_or("Show Apps", |i| i.name.as_str());
+                let (l, s) = v[n];
+                let half = g.text_width(t, &self.font) / 2.0 + 10.0 * k;
+                let c = (l + s / 2.0).clamp(half, self.w - half);
+                let b = floor - s - 9.0 * k;
+                let r = rect(c - half, b - 25.0 * k, c + half, b);
+                g.round_rect(r, 8.0 * k, color(0.09, 0.09, 0.11, 0.92), Some(color(1.0, 1.0, 1.0, 0.14)));
+                g.text(t, &self.font, r, color(1.0, 1.0, 1.0, 1.0));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn w(h: isize, k: &str) -> Win { Win { h, key: k.into() } }
+    fn keys(v: &[Item]) -> Vec<&str> { v.iter().map(|i| i.key.as_str()).collect() }
+    #[test] fn windows_join_pins_and_order_is_stable() {
+        let mut v = vec![Item { key: "a".into(), name: "A".into(), pinned: true, wins: vec![], bounce: None }];
+        assert!(merge(&mut v, &[w(1, "b"), w(2, "a"), w(3, "b")], |k| k.into()));
+        assert_eq!(keys(&v), ["a", "b"]); assert_eq!(v[1].wins, [1, 3]);
+        assert!(merge(&mut v, &[w(9, "c"), w(3, "b")], |k| k.into()));
+        assert_eq!(keys(&v), ["a", "b", "c"]); assert!(v[0].wins.is_empty());
+        assert!(!merge(&mut v, &[w(3, "b"), w(9, "c")], |k| k.into()));
+        assert!(merge(&mut v, &[], |k| k.into())); assert_eq!(keys(&v), ["a"]);
+    }
+}

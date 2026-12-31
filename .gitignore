@@ -1,0 +1,6 @@
+/target/
+*.exe
+*.exe.*
+MacDock.old
+MacDock.new
+*.mp4
