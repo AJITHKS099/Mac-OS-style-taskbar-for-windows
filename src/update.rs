@@ -104,12 +104,19 @@ pub fn swap(exe: &Path, new: &[u8]) -> std::io::Result<()> {
     if let Err(e) = std::fs::rename(&fresh, exe) { let _ = std::fs::rename(&old, exe); return Err(e); }
     Ok(())
 }
-/// Undo `swap`.
+/// Undo `swap`. The bad file may still be running or being scanned, so it is moved aside rather than
+/// deleted, and a busy moment is waited out.
 pub fn roll_back(exe: &Path) -> bool {
-    let old = beside(exe, "old");
+    let (old, bad) = (beside(exe, "old"), beside(exe, "bad"));
     if !old.exists() { return false; }
-    let _ = std::fs::remove_file(exe);
-    std::fs::rename(old, exe).is_ok()
+    for _ in 0..40 {
+        let _ = std::fs::remove_file(&bad);
+        if !exe.exists() || std::fs::rename(exe, &bad).is_ok() {
+            if std::fs::rename(&old, exe).is_ok() { let _ = std::fs::remove_file(&bad); return true; }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    false
 }
 
 fn install(r: &Release, exe: &Path) -> std::result::Result<(), String> {
@@ -130,7 +137,7 @@ impl Updater {
             loop {
                 let ask = match asked.recv_timeout(wait) { Ok(a) => a, Err(RecvTimeoutError::Timeout) => Ask::Auto, Err(_) => return };
                 wait = Duration::from_secs(6 * 3600);
-                if ask == Ask::Auto { let _ = std::fs::remove_file(beside(&exe, "old")); }
+                if ask == Ask::Auto { for e in ["old", "bad"] { let _ = std::fs::remove_file(beside(&exe, e)); } }
                 // One version is already in place and only needs a restart.
                 if matches!(*st.lock().unwrap(), State::Ready(_)) { continue; }
                 let p = prefs::load().unwrap_or_default();
@@ -173,6 +180,19 @@ mod tests {
         assert!(read_release("<html>").is_err());
     }
     #[test] fn checksum_is_sha256() { assert_eq!(sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"); }
+    #[test] fn roll_back_works_while_the_bad_version_is_running() {
+        let d = std::env::temp_dir().join(format!("macdock-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let e = d.join("MacDock.exe");
+        std::fs::write(&e, "good").unwrap();
+        swap(&e, &std::fs::read(r"C:\Windows\System32\ping.exe").unwrap()).unwrap();
+        let mut c = std::process::Command::new(&e).args(["-n", "5", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        assert!(std::fs::remove_file(&e).is_err() || !e.exists());
+        assert!(roll_back(&e));
+        assert_eq!(std::fs::read(&e).unwrap(), b"good");
+        let _ = c.kill(); let _ = c.wait();
+        std::fs::remove_dir_all(d).unwrap();
+    }
     #[test] fn swap_and_roll_back() {
         let d = std::env::temp_dir().join(format!("macdock-test-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();

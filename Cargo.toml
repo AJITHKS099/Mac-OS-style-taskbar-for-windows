@@ -1,6 +1,6 @@
 [package]
 name = "macdock"
-version = "1.0.0"
+version = "1.0.1"
 description = "A macOS-style dock, top bar and 3D desktop switcher for Windows"
 repository = "https://github.com/AJITHKS099/Mac-OS-style-taskbar-for-windows"
 edition = "2021"

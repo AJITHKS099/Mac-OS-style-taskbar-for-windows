@@ -158,7 +158,7 @@ impl App {
             sys::minimise_animation(self.animated);
             for h in [self.dock_s.hwnd, self.bar_s.hwnd] { sys::release(h); let _ = ShowWindow(h, SW_HIDE); }
             let _ = ShowWindow(self.over_h, SW_HIDE);
-            self.panel = None;
+            self.close_settings();
             for h in [self.dock_s.hwnd, self.bar_s.hwnd, self.over_h] { let _ = DestroyWindow(h); }
             sys::show_taskbar(true);
         }
