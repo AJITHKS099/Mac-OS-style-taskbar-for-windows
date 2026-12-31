@@ -56,7 +56,7 @@ impl Panel {
             for (h, on, title, sub) in [
                 (Hit::Autostart, sys::autostart(), "Start with Windows", "Open the dock when you sign in"),
                 (Hit::AutoUpdate, p.auto_update, "Update automatically", "Download and install new versions by itself"),
-                (Hit::Stats, p.stats, "Show CPU and network speed", "In the top bar, left of the tray icons"),
+                (Hit::Stats, p.stats, "Show CPU and network speed", "At the left end of the top bar"),
             ] {
                 let a = Self::area(h);
                 g.round_rect(r(a), 10.0 * k, if self.hover == Some(h) { lit } else { card }, None);

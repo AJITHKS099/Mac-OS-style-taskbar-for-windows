@@ -127,6 +127,17 @@ fn icon(key: &str, side: i32) -> Option<Img> {
     }
     fetch(key, 48).map(|i| tile(&i, side, key == BIN))
 }
+/// Stand-in for a window that cannot be photographed: its icon on a dark card.
+pub fn card(key: &str) -> Img {
+    let mut c = Img::solid(1200, 750, [38, 36, 36, 255]);
+    if let Some(i) = icon(key, 220) {
+        for y in 0..i.h { for x in 0..i.w {
+            let (s, d) = (((y * i.w + x) * 4) as usize, (((y + 265) * 1200 + x + 490) * 4) as usize);
+            for k in 0..3 { c.px[d + k] = (i.px[s + k] as u32 + c.px[d + k] as u32 * (255 - i.px[s + 3] as u32) / 255).min(255) as u8; }
+        } }
+    }
+    c
+}
 fn framed(i: &Img) -> bool {
     if i.w < 128 || i.h < 128 { return false; }
     let near = |v: i32, m: i32| (v - m / 2).abs() <= m / 7;

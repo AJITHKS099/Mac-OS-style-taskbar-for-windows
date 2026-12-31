@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 //! macdock: a macOS-style dock, a top bar, and a 3D ring for switching virtual desktops.
-mod apps; mod bar; mod capture; mod desktops; mod dock; mod geom; mod gfx; mod menus; mod overlay; mod panel; mod prefs; mod shots; mod sys; mod tray; mod update;
+mod apps; mod bar; mod capture; mod desktops; mod dock; mod geom; mod gfx; mod overlay; mod panel; mod power; mod prefs; mod shots; mod sys; mod tray; mod update;
 
 use apps::hwnd;
 use bar::Spot;
@@ -30,7 +30,9 @@ macro_rules! timed { ($n:expr, $e:expr) => {{
     r
 }} }
 
-pub enum Ev { Tray(tray::Msg), Msg(isize, u32, usize, isize), Next(bool) }
+pub enum Ev { Tray(tray::Msg), Msg(isize, u32, usize, isize), /// Turn the ring, opening it first: of windows (Alt+Tab) or desktops (Ctrl+Alt+Tab).
+    Next { back: bool, wins: bool }, /// Alt was let go, or Escape pressed: take the window in front or none.
+    Pick { cancel: bool } }
 thread_local! { static EVENTS: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) }; }
 /// Window procedures only queue; everything is handled from the main loop, so nothing re-enters.
 pub fn push(e: Ev) { EVENTS.with(|q| q.borrow_mut().push_back(e)); }
@@ -39,6 +41,10 @@ pub fn push(e: Ev) { EVENTS.with(|q| q.borrow_mut().push_back(e)); }
 const NOTHING: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 const WM_NEXT: u32 = WM_APP + 2;
 const WM_SETTINGS: u32 = WM_APP + 3;
+const WM_PICK: u32 = WM_APP + 4;
+/// Off while a game or film fills the screen or a menu is open: then Alt+Tab stays with Windows.
+static OUR_TABS: AtomicBool = AtomicBool::new(false);
+static SWITCHING: AtomicBool = AtomicBool::new(false);
 /// Nudge the main loop from another thread.
 pub fn wake() { unsafe { let _ = PostThreadMessageW(MAIN.load(Ordering::Relaxed), WM_NULL, WPARAM(0), LPARAM(0)); } }
 
@@ -67,39 +73,29 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
     }
 }
 
-/// Windows keeps Ctrl+Alt+Tab for itself, so it has to be picked out here. Every other key is
+/// Windows keeps Alt+Tab and Ctrl+Alt+Tab for itself, so they have to be picked out here. Every other key is
 /// passed straight on; nothing is stored.
 unsafe extern "system" fn keyhook(c: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if c == 0 && matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+    if c == 0 {
+        let press = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let tell = |m: u32, v: usize| { let _ = PostThreadMessageW(MAIN.load(Ordering::Relaxed), m, WPARAM(v), LPARAM(0)); };
         let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
         let down = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
-        if k.vkCode == VK_TAB.0 as u32 && down(VK_CONTROL) && down(VK_MENU) {
-            let _ = PostThreadMessageW(MAIN.load(Ordering::Relaxed), WM_NEXT, WPARAM(down(VK_SHIFT) as usize), LPARAM(0));
-            return LRESULT(1);
+        let key = VIRTUAL_KEY(k.vkCode as u16);
+        if press && key == VK_TAB && down(VK_MENU) {
+            let back = down(VK_SHIFT) as usize;
+            if down(VK_CONTROL) { tell(WM_NEXT, back); return LRESULT(1); }
+            if OUR_TABS.load(Ordering::Relaxed) && !down(VK_LWIN) && !down(VK_RWIN) {
+                SWITCHING.store(true, Ordering::Relaxed);
+                tell(WM_NEXT, back | 2);
+                return LRESULT(1);
+            }
         }
-    }
-    CallNextHookEx(None, c, w, l)
-}
-
-thread_local! {
-    /// The open bar menu, the bar's height, and where the titles are.
-    static OPEN_TITLES: RefCell<(usize, i32, Vec<(i32, i32, usize)>)> = const { RefCell::new((0, 0, vec![])) };
-    /// Where the mouse was last seen; menus also report "moves" of a mouse at rest.
-    static MOUSE: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
-    static NEXT_TITLE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
-/// While a bar menu is open: moving onto another title, or pressing left or right, opens that one.
-unsafe extern "system" fn menuhook(c: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if c == MSGF_MENU as i32 {
-        let m = &*(l.0 as *const MSG);
-        let moved = m.message == WM_MOUSEMOVE && MOUSE.replace((m.pt.x, m.pt.y)) != (m.pt.x, m.pt.y);
-        let to = OPEN_TITLES.with_borrow(|(at, h, t)| match m.message {
-            WM_MOUSEMOVE if moved && m.pt.y < *h => t.iter().find(|i| m.pt.x >= i.0 && m.pt.x < i.1).map(|i| i.2),
-            WM_KEYDOWN if m.wParam.0 == VK_RIGHT.0 as usize => Some((at + 1) % t.len().max(1)),
-            WM_KEYDOWN if m.wParam.0 == VK_LEFT.0 as usize => Some((at + t.len().max(1) - 1) % t.len().max(1)),
-            _ => None,
-        }.filter(|n| n != at));
-        if to.is_some() && NEXT_TITLE.get().is_none() { NEXT_TITLE.set(to); let _ = EndMenu(); return LRESULT(1); }
+        if SWITCHING.load(Ordering::Relaxed) {
+            // Alt+Escape means something else to Windows, so it must not get through.
+            if press && key == VK_ESCAPE { SWITCHING.store(false, Ordering::Relaxed); tell(WM_PICK, 1); return LRESULT(1); }
+            if !press && matches!(key, VK_MENU | VK_LMENU | VK_RMENU) { SWITCHING.store(false, Ordering::Relaxed); tell(WM_PICK, 0); }
+        }
     }
     CallNextHookEx(None, c, w, l)
 }
@@ -110,7 +106,7 @@ struct App {
     tray: tray::Tray, tray_h: HWND, edges: Option<std::thread::JoinHandle<()>>, mem: desktops::Membership, apps: apps::Apps, meter: (Sender<()>, Receiver<sys::Status>), status: sys::Status,
     shots: shots::Shots, poured: HashMap<isize, (capture::Img, [f32; 4])>, animated: bool,
     dock_dirty: bool, bar_dirty: bool, region: [i32; 4], hidden: bool, minute: String,
-    front: (isize, String), wall: (String, Option<Receiver<(String, f32)>>, HashMap<String, f32>), shut: (usize, Instant),
+    label: Option<(gfx::Surface, usize)>, label_font: windows::Win32::Graphics::DirectWrite::IDWriteTextFormat, snaps: Option<Receiver<(isize, capture::Img)>>, power: Option<power::Menu>, wall: (String, Option<Receiver<(String, f32)>>, HashMap<String, f32>),
     prefs: prefs::Prefs, updater: update::Updater, update_seen: update::State, by_hand: bool, panel: Option<panel::Panel>,
     scan: Instant, slow: Instant, quit: bool,
 }
@@ -151,7 +147,7 @@ impl App {
                 tray: Default::default(), tray_h: HWND::default(), edges: Some(edges), mem: desktops::Membership::new()?, apps: Default::default(),
                 meter: sys::watch_status(), status: Default::default(), shots: shots::Shots::start(sw, sh, scale), poured: HashMap::new(),
                 animated: true, dock_dirty: true, bar_dirty: true, region: [0; 4], hidden: false, minute: String::new(),
-                front: (0, String::new()), wall: (String::new(), None, HashMap::new()), shut: (0, now),
+                label: None, label_font: g.font(w!("Segoe UI Variable Text"), 15.0 * scale, false)?, snaps: None, power: None, wall: (String::new(), None, HashMap::new()),
                 scan: now - Duration::from_secs(9), slow: now - Duration::from_secs(9), quit: false,
                 prefs: prefs::load().unwrap_or_default(), updater: update::Updater::start(std::env::current_exe().unwrap_or_default()), update_seen: update::State::Idle, by_hand: false, panel: None,
                 g, sw, sh, scale,
@@ -184,6 +180,9 @@ impl App {
             for h in [self.dock_s.hwnd, self.bar_s.hwnd] { sys::release(h); let _ = ShowWindow(h, SW_HIDE); }
             let _ = ShowWindow(self.over_h, SW_HIDE);
             self.close_settings();
+            self.close_power();
+            self.label = None;
+            OUR_TABS.store(false, Ordering::Relaxed);
             for h in [self.dock_s.hwnd, self.bar_s.hwnd, self.over_h] { let _ = DestroyWindow(h); }
             sys::show_taskbar(true);
         }
@@ -242,20 +241,6 @@ impl App {
         if self.dock.update(&w) { self.dock_dirty = true; }
         self.poured.retain(|h, _| w.iter().any(|x| x.h == *h));
         if !self.tray_h.is_invalid() { tray::front(self.tray_h); }
-        self.who(&w);
-    }
-
-    /// Which app the menus belong to. Our own windows and pop-ups taking focus do not change it.
-    fn who(&mut self, w: &[apps::Win]) {
-        let f = unsafe { GetForegroundWindow() };
-        let gone = |h: isize| h == 0 || unsafe { IsIconic(hwnd(h)).as_bool() } || !w.iter().any(|x| x.h == h) || !self.mem.on_current(hwnd(h));
-        if let Some(x) = w.iter().find(|x| x.h == f.0 as isize) { self.front = (x.h, x.key.clone()); }
-        else if matches!(apps::class(f).as_str(), "Progman" | "WorkerW") { self.front = (0, String::new()); }
-        // Something without a place in the dock is in front, a system prompt say: name the app behind it.
-        else if gone(self.front.0) { self.front = w.iter().find(|x| !gone(x.h)).map_or((0, String::new()), |x| (x.h, x.key.clone())); }
-        let mut n = if self.front.0 == 0 { "Desktop".into() } else { self.dock.name(&self.front.1) };
-        if n.chars().count() > 26 { n = n.chars().take(25).collect::<String>().trim_end().to_string() + "…"; }
-        if n != self.bar.app { self.bar.app = n; self.bar_dirty = true; }
     }
 
     /// Match the bar to the wallpaper behind it. Reading a picture takes a moment, so a thread does it.
@@ -284,6 +269,7 @@ impl App {
         // An update that installed itself takes effect while nobody is at the computer.
         if self.prefs.auto_update && matches!(self.update_seen, update::State::Ready(_)) && sys::away() > 300 && self.over.off() && !self.hidden { self.restart_updated(); }
         let full = self.over.off() && sys::fullscreen(self.sw, self.sh);
+        OUR_TABS.store(!full, Ordering::Relaxed);
         if full != self.hidden {
             self.hidden = full;
             for h in [self.bar_s.hwnd, self.dock_s.hwnd] { unsafe { let _ = ShowWindow(h, if full { SW_HIDE } else { SW_SHOWNOACTIVATE }); } }
@@ -300,9 +286,8 @@ impl App {
             let t = bar::clock();
             if t != self.minute { self.minute = t; self.bar_dirty = true; }
             if self.tray.sweep() { self.bar_dirty = true; }
-            let mid = self.sw as f32 / 2.0;
-            let gap = sys::notch(self.sw, self.sh).map_or((mid - 20.0, mid + 20.0), |h| unsafe { let mut r = RECT::default(); let _ = GetWindowRect(h, &mut r); (r.left as f32, r.right as f32) });
-            if gap != self.bar.gap { self.bar.gap = gap; self.bar_dirty = true; }
+            let notch = sys::notch(self.sw, self.sh).map(|h| unsafe { let mut r = RECT::default(); let _ = GetWindowRect(h, &mut r); (r.left as f32, r.right as f32) });
+            if notch != self.bar.notch { self.bar.notch = notch; self.bar_dirty = true; }
             self.tone();
         }
         let u = self.updater.now();
@@ -322,11 +307,15 @@ impl App {
         }
         if self.dock.gather(&self.g, Duration::ZERO) { self.dock_dirty = true; STIRRED.store(true, Ordering::Relaxed); }
         while let Ok((id, i)) = self.shots.got.try_recv() { timed!("store", self.store(id, &i)); }
+        while let Some(Ok((h, i))) = self.snaps.as_ref().map(|r| r.try_recv()) {
+            if let Mode::Ring(r) = &mut self.over.mode { if let Some(p) = r.panes.iter_mut().find(|p| p.win == h) { p.tex = self.g.texture(&i).ok(); p.size = (i.w as f32, i.h as f32); } }
+        }
         if self.over.hide_at.is_some_and(|t| t <= Instant::now()) {
             self.over.hide_at = None;
             self.over.mode = Mode::Off;
             unsafe { let _ = ShowWindow(self.over_h, SW_HIDE); }
             self.over_s = None;
+            sys::minimise_animation(self.animated);
         }
     }
     fn store(&mut self, id: GUID, i: &capture::Img) {
@@ -358,6 +347,7 @@ impl App {
             let _ = self.g.draw(&self.bar_s, false, |g| b.draw(g, s, t, stats));
         }
         if over && timed!("overframe", self.effect(dt)) { self.landed(); }
+        self.caption();
         moving || self.busy()
     }
 
@@ -376,6 +366,11 @@ impl App {
     fn landed(&mut self) {
         let mut wait = 60;
         match &self.over.mode {
+            Mode::Ring(r) if !r.panes.is_empty() => {
+                let h = hwnd(if r.dropped { r.before } else { r.panes[r.closing.map_or(r.home, |c| c.3)].win });
+                if !r.dropped && unsafe { IsIconic(h).as_bool() } { sys::minimise_animation(false); restore(h); wait = 180; } else { activate(h); wait = 90; }
+                self.snaps = None;
+            }
             Mode::Ring(r) => {
                 let to = r.closing.map_or(r.home, |c| c.3);
                 let id = r.ids[to];
@@ -400,9 +395,113 @@ impl App {
         }
     }
 
-    fn next(&mut self, back: bool) {
+    /// Alt+Tab: every window of this desktop lifts into a ring, the previous one in front.
+    fn next_window(&mut self, back: bool) {
+        let list: Vec<_> = self.apps.windows(&self.mem).into_iter().filter(|w| self.mem.on_current(hwnd(w.h))).take(24).collect();
+        if list.is_empty() { return; }
+        let before = unsafe { GetForegroundWindow().0 as isize };
+        desktops::send_keys(&[NOTHING]);
+        let (out, got) = std::sync::mpsc::channel();
+        let mut due = 0;
+        let mut have: HashMap<isize, std::sync::Arc<capture::Img>> = HashMap::new();
+        let mut panes = vec![];
+        for w in &list {
+            let h = hwnd(w.h);
+            let small = unsafe { IsIconic(h).as_bool() };
+            let old = self.shots.keep.lock().unwrap().last.get(&w.h).cloned();
+            let kept = small.then(|| self.poured.get(&w.h).map(|p| std::sync::Arc::new(p.0.clone()))).flatten().or(old);
+            // Every window is photographed on its own thread, so a slow one holds up nobody else.
+            if !small || kept.is_none() {
+                due += !small as usize;
+                let (out, id, key) = (out.clone(), w.h, w.key.clone());
+                std::thread::spawn(move || {
+                    let i = if small { None } else { capture::window(hwnd(id)) };
+                    let i = i.unwrap_or_else(|| { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } apps::card(&key) });
+                    let _ = out.send((id, i));
+                    wake();
+                });
+            }
+            if let Some(i) = kept { have.insert(w.h, i); }
+            let rect = if small {
+                let (i, top) = (self.dock.target(&w.key).unwrap_or([self.sw as f32 / 2.0 - 20.0, self.sw as f32 / 2.0 + 20.0, 0.0]), self.sh as f32 - 50.0 * self.scale);
+                [i[0], top, i[1], top + (i[1] - i[0]) * 0.7]
+            } else { let r = capture::frame_rect(h); [r.left as f32, r.top as f32, r.right as f32, r.bottom as f32] };
+            let title = apps::title(h);
+            panes.push(overlay::Pane { win: w.h, key: w.key.clone(), title, size: (self.sw as f32 * 0.6, self.sh as f32 * 0.6), rect, tex: None, round: if unsafe { IsZoomed(h).as_bool() } { 0.0 } else { 8.0 * self.scale } });
+        }
+        // Fresh pictures make the lift-off seamless; whatever is late appears during the flight.
+        let until = Instant::now() + Duration::from_millis(130);
+        while due > 0 {
+            let Ok((h, i)) = got.recv_timeout(until.saturating_duration_since(Instant::now())) else { break };
+            due -= 1;
+            have.insert(h, std::sync::Arc::new(i));
+        }
+        for p in &mut panes { if let Some(i) = have.get(&p.win) { p.tex = self.g.texture(i).ok(); p.size = (i.w as f32, i.h as f32); } }
+        self.snaps = Some(got);
+        let (ids, cur) = desktops::list();
+        let wall = desktops::wallpaper(&ids[cur]).and_then(|p| self.shots.keep.lock().unwrap().walls.get(&p).cloned());
+        if let Some(w) = &wall { self.over.glass = self.g.texture(&capture::blurred(w)).ok(); }
+        let wall = wall.and_then(|w| self.g.texture(&w).ok());
+        // Coming from the desktop itself, the window used last is the first choice.
+        let home = panes.iter().position(|p| p.win == before);
+        let to = match (home, back) { (Some(h), false) => h as f32 + 1.0, (Some(h), true) => h as f32 - 1.0, (None, false) => 0.0, (None, true) => -1.0 };
+        self.over_s = None;
+        self.over.open_windows(panes, wall, before, home.unwrap_or(0), to);
+        self.effect(0.0);
+        self.show_overlay(true);
+    }
+
+    fn pick(&mut self, cancel: bool) {
+        let work = sys::work_area();
+        let Mode::Ring(r) = &mut self.over.mode else { return };
+        if r.panes.is_empty() || r.closing.is_some() { return; }
+        if cancel { return r.drop_it(); }
+        let f = r.front();
+        r.land(f, work);
+    }
+
+    /// Name and icon of the window in front of the ring.
+    fn caption(&mut self) {
+        let now = match &self.over.mode { Mode::Ring(r) if !r.panes.is_empty() && r.ready() => Some(r.front()), _ => None };
+        if now == self.label.as_ref().map(|l| l.1) { return; }
+        let Some(n) = now else { if let Some((s, _)) = self.label.take() { let h = s.hwnd; drop(s); unsafe { let _ = DestroyWindow(h); } } return };
+        let k = self.scale;
+        let (w, h) = ((640.0 * k) as i32, (48.0 * k) as i32);
+        if self.label.is_none() {
+            let Ok(hw) = window(w!("MacDockLabel"), WS_EX_NOACTIVATE, (self.sw - w) / 2, self.sh - ((dock::HEIGHT + 62.0) * k) as i32, w, h) else { return };
+            let Ok(s) = self.g.surface(hw, w, h, gfx::Kind::Draw) else { return };
+            unsafe { let _ = ShowWindow(hw, SW_SHOWNOACTIVATE); }
+            self.label = Some((s, n));
+        }
+        let Mode::Ring(r) = &self.over.mode else { return };
+        let p = &r.panes[n];
+        let mut t = if p.title.is_empty() { self.dock.name(&p.key) } else { p.title.clone() };
+        if t.chars().count() > 58 { t = t.chars().take(57).collect::<String>() + "…"; }
+        let (icon, font) = (self.dock.icon(&p.key), &self.label_font);
+        let Some((s, at)) = &mut self.label else { return };
+        *at = n;
+        let _ = self.g.draw(s, false, |g| {
+            let (w, h) = (w as f32, h as f32);
+            let tw = g.text_width(&t, font);
+            let all = tw + 60.0 * k;
+            let l = (w - all) / 2.0;
+            g.round_rect(gfx::rect(l, 0.0, l + all, h), 16.0 * k, gfx::color(0.047, 0.047, 0.047, 0.96), Some(gfx::color(1.0, 1.0, 1.0, 0.10)));
+            if let Some(b) = &icon { g.image(b, gfx::rect(l + 11.0 * k, 10.0 * k, l + 39.0 * k, 38.0 * k), 1.0); }
+            g.text(&t, font, gfx::rect(l + 46.0 * k, 0.0, l + 47.0 * k + tw, h), gfx::color(1.0, 1.0, 1.0, 1.0));
+        });
+    }
+
+    fn next(&mut self, back: bool, wins: bool) {
+        // Alt+Tab again while the last switch is still landing: finish that one first.
+        if wins && matches!(&self.over.mode, Mode::Ring(r) if r.closing.is_some() && !r.panes.is_empty()) {
+            if self.over.hide_at.is_none() { self.landed(); }
+            self.over.hide_at = None;
+            self.over.mode = Mode::Off;
+        }
         if let Mode::Ring(r) = &mut self.over.mode { r.turn(if back { -1.0 } else { 1.0 }); return; }
         if self.busy() || self.hidden { return; }
+        self.close_power();
+        if wins { return timed!("windows", self.next_window(back)); }
         // The app in front saw Alt go down but not Tab; without another key it would open its menu.
         desktops::send_keys(&[NOTHING]);
         let (ids, cur) = desktops::list();
@@ -490,8 +589,10 @@ impl App {
             let _ = GetCursorPos(&mut p);
             let h = self.dock_s.hwnd;
             let _ = SetForegroundWindow(h);
+            OUR_TABS.store(false, Ordering::Relaxed);
             let r = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_CENTERALIGN | TPM_NONOTIFY, p.x, self.sh - ((dock::HEIGHT + 4.0) * self.scale) as i32, None, h, None).0 as usize;
             let _ = DestroyMenu(m);
+            OUR_TABS.store(true, Ordering::Relaxed);
             self.dock.mouse = None;
             match (r, it) {
                 (1, Some((k, ..))) => { self.dock.bounce(&k); apps::launch(&k); }
@@ -509,88 +610,48 @@ impl App {
         }
     }
 
-    /// Open a menu of the bar and stay with the mouse or arrow keys as they move to the next title.
-    fn bar_menu(&mut self, mut at: usize) {
-        if self.shut.0 == at && self.shut.1.elapsed() < Duration::from_millis(250) { return; } // the click that closed it
-        let (win, key) = self.front.clone();
-        let it = self.dock.items.iter().find(|i| i.key == key);
-        let title = |h: isize| { let t: String = apps::title(hwnd(h)).chars().take(60).collect(); if t.is_empty() { "Window".into() } else { t } };
-        let f = menus::Front {
-            win, name: self.bar.app.clone(), pinned: it.is_some_and(|i| i.pinned),
-            terminal: matches!(apps::class(hwnd(win)).as_str(), "CASCADIA_HOSTING_WINDOW_CLASS" | "ConsoleWindowClass" | "mintty"),
-            wins: if win == 0 { vec![] } else { it.map_or(vec![], |i| { let mut v = i.wins.clone(); v.sort(); v.into_iter().map(|h| (h, title(h))).collect() }) },
-        };
-        let owner = self.dock_s.hwnd;
-        let titles: Vec<(i32, i32, usize)> = self.bar.spots.iter().filter_map(|s| if let Spot::Title(n) = s.2 { Some((s.0 as i32, s.1 as i32, n)) } else { None }).collect();
-        let mut p = POINT::default();
-        unsafe { let _ = GetCursorPos(&mut p); }
-        MOUSE.set((p.x, p.y));
-        let picked = loop {
-            let rows = menus::rows(at, &f);
-            self.bar.hover = Some(Spot::Title(at));
-            self.bar_dirty = true;
-            self.render(0.0);
-            NEXT_TITLE.set(None);
-            OPEN_TITLES.set((at, self.bar.h as i32, titles.clone()));
-            let n = unsafe {
-                let Ok(m) = CreatePopupMenu() else { return };
-                for (i, r) in rows.iter().enumerate() {
-                    if r.act.is_none() { let _ = AppendMenuW(m, MF_SEPARATOR, 0, None); continue; }
-                    let _ = AppendMenuW(m, MF_STRING | if r.tick { MF_CHECKED } else { MF_UNCHECKED } | if r.on { MF_ENABLED } else { MF_GRAYED }, i + 1, &HSTRING::from(r.text.replace('&', "&&")));
-                }
-                let _ = SetForegroundWindow(owner);
-                let hook = SetWindowsHookExW(WH_MSGFILTER, Some(menuhook), None, GetCurrentThreadId());
-                let n = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, self.bar.left(Spot::Title(at)) as i32, self.bar.h as i32 + 2, None, owner, None).0 as usize;
-                if let Ok(h) = hook { let _ = UnhookWindowsHookEx(h); }
-                let _ = DestroyMenu(m);
-                n
-            };
-            match NEXT_TITLE.take() { Some(to) => at = to, None => break rows.into_iter().nth(n.wrapping_sub(1)).and_then(|r| r.act) }
-        };
-        self.shut = (at, Instant::now());
-        self.bar.hover = None;
-        self.bar_dirty = true;
-        self.dock.mouse = None;
-        // Hand the keyboard back to the app the menu was about.
-        if win != 0 { activate(hwnd(win)); }
-        if let Some(a) = picked { self.act(a, win, &key); }
+    fn show_power(&mut self) {
+        if self.power.is_some() { return self.close_power(); }
+        let k = self.scale;
+        let (w, h) = ((power::W * k) as i32, (power::H * k) as i32);
+        let Ok(hw) = window(w!("MacDockPower"), WINDOW_EX_STYLE(0), self.sw - w - (8.0 * k) as i32, self.bar.h as i32 + (6.0 * k) as i32, w, h) else { return };
+        self.power = self.g.surface(hw, w, h, gfx::Kind::Draw).and_then(|s| power::Menu::new(&self.g, s, k)).ok();
+        if let Some(p) = &self.power { p.draw(&self.g); }
+        unsafe { let _ = ShowWindow(hw, SW_SHOW); }
+        activate(hw);
     }
-
-    fn act(&mut self, a: menus::Do, win: isize, key: &str) {
-        use menus::Do;
-        let mine: Vec<isize> = self.dock.items.iter().find(|i| i.key == key).map_or(vec![], |i| i.wins.clone());
-        let post = |h: isize| unsafe { let _ = PostMessageW(Some(hwnd(h)), WM_CLOSE, WPARAM(0), LPARAM(0)); };
-        match a {
-            // Only ever type into the app the menu was opened for.
-            Do::Keys(k) => {
-                let until = Instant::now() + Duration::from_millis(400);
-                while unsafe { GetForegroundWindow() } != hwnd(win) { if Instant::now() > until { return; } std::thread::sleep(Duration::from_millis(10)); }
-                desktops::send_keys(&k);
-            }
-            Do::Run(w) => apps::launch(w),
-            Do::Power(p) => { std::thread::spawn(move || sys::power(p)); }
-            Do::Show(h) => self.open(h, key),
-            Do::Close => post(win),
-            Do::QuitApp => mine.into_iter().for_each(post),
-            Do::Minimise => self.minimise(win, key),
-            Do::Zoom => unsafe { let w = hwnd(win); let _ = ShowWindowAsync(w, if IsZoomed(w).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }); },
-            Do::HideApp => for h in mine { unsafe { let _ = ShowWindowAsync(hwnd(h), SW_MINIMIZE); } },
-            Do::Pin => { if let Some(i) = self.dock.items.iter_mut().find(|i| i.key == key) { i.pinned = !i.pinned; } dock::group(&mut self.dock.items); self.dock.save(); self.dock_dirty = true; }
-            Do::Start => desktops::send_keys(&[VK_LWIN]),
-            Do::Ring => self.next(false),
-            Do::Settings => self.show_settings(),
-            Do::Quit => self.quit = true,
+    fn close_power(&mut self) { if let Some(p) = self.power.take() { let h = p.surface.hwnd; drop(p); unsafe { let _ = DestroyWindow(h); } } }
+    fn on_power(&mut self, m: u32, w: usize, y: f32) {
+        let Some(p) = &mut self.power else { return };
+        let mut press = None;
+        match m {
+            WM_KILLFOCUS | WM_CLOSE => return self.close_power(),
+            WM_MOUSEMOVE => { track(p.surface.hwnd); let at = p.at(y); if !p.point(at) { return; } }
+            WM_MOUSELEAVE => { p.point(None); }
+            WM_LBUTTONUP => press = p.at(y),
+            WM_KEYDOWN => match VIRTUAL_KEY(w as u16) {
+                VK_ESCAPE => return self.close_power(),
+                VK_DOWN | VK_TAB => p.step(1),
+                VK_UP => p.step(3),
+                VK_RETURN | VK_SPACE => press = p.hover,
+                _ => return,
+            },
+            _ => return,
         }
+        if let Some(a) = press.and_then(|n| p.press(n)) { self.close_power(); std::thread::spawn(move || sys::power(a)); return; }
+        p.draw(&self.g);
     }
 
     fn handle(&mut self, e: Ev) {
         let (h, m, w, l) = match e {
             Ev::Tray(t) => { if self.tray.apply(t) { self.bar_dirty = true; } return; }
-            Ev::Next(back) => return timed!("next", self.next(back)),
+            Ev::Next { back, wins } => return timed!("next", self.next(back, wins)),
+            Ev::Pick { cancel } => return self.pick(cancel),
             Ev::Msg(h, m, w, l) => (h, m, w, l),
         };
         let (x, y) = ((l & 0xffff) as i16 as f32, (l >> 16 & 0xffff) as i16 as f32);
         if self.panel.as_ref().is_some_and(|p| p.surface.hwnd.0 as isize == h) { return self.on_settings(m, w, x, y); }
+        if self.power.as_ref().is_some_and(|p| p.surface.hwnd.0 as isize == h) { return self.on_power(m, w, y); }
         if m == WM_SETTINGS { return self.show_settings(); }
         if m == WM_CLOSE { self.quit = true; return; }
         // A different screen size changes everything; the simplest correct answer is a fresh start.
@@ -637,7 +698,7 @@ impl App {
         p.x >= r[0] && p.x < r[2] && p.y >= r[1] + top && p.y < r[3] + top
     }
 
-    fn cancel_ring(&mut self) -> bool { if let Mode::Ring(r) = &mut self.over.mode { let h = r.home; r.close(h); true } else { false } }
+    fn cancel_ring(&mut self) -> bool { if let Mode::Ring(r) = &mut self.over.mode { r.drop_it(); true } else { false } }
 
     fn on_bar(&mut self, m: u32, w: usize, x: f32) {
         let spot = self.bar.at(x);
@@ -645,11 +706,11 @@ impl App {
             WM_MOUSEMOVE => { track(self.bar_s.hwnd); if self.bar.hover != spot { self.bar.hover = spot; self.bar_dirty = true; } }
             WM_MOUSELEAVE => { self.bar.hover = None; self.bar_dirty = true; }
             WM_MOUSEWHEEL => { sys::nudge_volume((w >> 16) as i16 > 0); let _ = self.meter.0.send(()); }
-            WM_LBUTTONDOWN => if let Some(Spot::Title(n)) = spot { if !self.cancel_ring() { self.bar_menu(n); } },
             WM_LBUTTONUP | WM_RBUTTONUP => match spot {
-                Some(Spot::Title(_)) => if m == WM_RBUTTONUP { self.menu(None) },
+                Some(Spot::Power) => self.show_power(),
                 Some(Spot::Clock) => desktops::send_keys(&[VK_LWIN, VK_N]),
-                Some(Spot::Status | Spot::Volume) => desktops::send_keys(&[VK_LWIN, VK_A]),
+                // The notch has its own controls; Windows' panel is only for PCs without one.
+                Some(Spot::Net | Spot::Battery | Spot::Controls | Spot::Volume) => if !sys::notch_controls() { desktops::send_keys(&[VK_LWIN, VK_A]) },
                 Some(Spot::Tray(h, id)) => {
                     let mut p = POINT::default();
                     unsafe { let _ = GetCursorPos(&mut p); }
@@ -663,7 +724,7 @@ impl App {
 
     fn on_ring(&mut self, m: u32, w: usize, x: f32, y: f32) {
         let hit = if m == WM_LBUTTONUP { self.over.pick(x, y) } else { None };
-        let width = self.sw as f32;
+        let (width, work) = (self.sw as f32, sys::work_area());
         let Mode::Ring(r) = &mut self.over.mode else { return };
         if r.closing.is_some() { return; }
         match m {
@@ -671,9 +732,9 @@ impl App {
                 VK_TAB => r.turn(if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 { -1.0 } else { 1.0 }),
                 VK_RIGHT | VK_DOWN => r.turn(1.0),
                 VK_LEFT | VK_UP => r.turn(-1.0),
-                VK_RETURN | VK_SPACE => { let f = r.front(); r.close(f); }
-                VK_ESCAPE => { let f = r.home; r.close(f); }
-                k if (VK_1.0..=VK_9.0).contains(&k.0) && ((k.0 - VK_1.0) as usize) < r.ids.len() => r.close((k.0 - VK_1.0) as usize),
+                VK_RETURN | VK_SPACE => { let f = r.front(); r.land(f, work); }
+                VK_ESCAPE => r.drop_it(),
+                k if (VK_1.0..=VK_9.0).contains(&k.0) && ((k.0 - VK_1.0) as usize) < r.len() => r.land((k.0 - VK_1.0) as usize, work),
                 _ => {}
             },
             WM_MOUSEWHEEL => r.turn(if (w >> 16) as i16 > 0 { -1.0 } else { 1.0 }),
@@ -686,11 +747,11 @@ impl App {
                 unsafe { let _ = ReleaseCapture(); }
                 match r.drag.take() {
                     Some((_, _, far)) if far > 8.0 => r.target = r.target.round(),
-                    Some(_) => { let to = hit.unwrap_or(r.home); r.close(to); }
+                    Some(_) => match hit { Some(to) => r.land(to, work), None => r.drop_it() },
                     None => {}
                 }
             }
-            WM_KILLFOCUS => { let f = r.home; r.close(f); }
+            WM_KILLFOCUS => r.drop_it(),
             _ => {}
         }
     }
@@ -780,7 +841,8 @@ fn main() -> Result<()> {
             let mut m = MSG::default();
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                 if m.message == WM_QUIT { app.quit = true; }
-                if m.message == WM_NEXT { push(Ev::Next(m.wParam.0 != 0)); continue; }
+                if m.message == WM_NEXT { push(Ev::Next { back: m.wParam.0 & 1 != 0, wins: m.wParam.0 & 2 != 0 }); continue; }
+                if m.message == WM_PICK { push(Ev::Pick { cancel: m.wParam.0 != 0 }); continue; }
                 DispatchMessageW(&m);
             }
             while let Some(e) = EVENTS.with(|q| q.borrow_mut().pop_front()) { app.handle(e); }

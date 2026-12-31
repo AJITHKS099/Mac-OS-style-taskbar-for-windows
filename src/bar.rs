@@ -1,6 +1,6 @@
-//! The top bar: logo, app name and menus on the left, tray, status and clock on the right.
-//! The middle stays free for a notch.
-use crate::{capture::Img, gfx::*, menus, sys::{self, Link, Status}, tray::Tray};
+//! The top bar: tray icons, status and the power button on the right. The middle stays free for a
+//! notch; without one the clock is shown too, since a notch brings its own.
+use crate::{capture::Img, gfx::*, sys::{self, Link, Status}, tray::Tray};
 use std::collections::HashMap;
 use windows::core::w;
 use windows::Win32::Graphics::Direct2D::{Common::D2D1_COLOR_F, ID2D1Bitmap1};
@@ -9,16 +9,15 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 const HEIGHT: f32 = 34.0;
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Spot { Title(usize), Clock, Status, Volume, Tray(isize, u32) }
+pub enum Spot { Power, Clock, Net, Battery, Controls, Volume, Tray(isize, u32) }
 
 pub struct Bar {
     pub w: f32, pub h: f32, pub scale: f32, pub spots: Vec<(f32, f32, Spot)>, pub hover: Option<Spot>,
-    /// What the notch covers when closed or not yet open; bar items stay out of it.
-    pub gap: (f32, f32),
+    /// What the notch may cover, if there is one; bar items stay out of it.
+    pub notch: Option<(f32, f32)>,
     /// Light wallpaper behind the bar: dark writing on a light strip, as on a Mac.
     pub light: bool,
-    pub app: String,
-    text: IDWriteTextFormat, bold: IDWriteTextFormat, sym: IDWriteTextFormat, bolt: IDWriteTextFormat, pics: HashMap<(isize, u32), (u32, bool, ID2D1Bitmap1)>,
+    text: IDWriteTextFormat, sym: IDWriteTextFormat, bolt: IDWriteTextFormat, pics: HashMap<(isize, u32), (u32, bool, ID2D1Bitmap1)>,
 }
 
 /// Bar height in 96-dpi units. Next to Dynamic Notch it follows the notch's own size settings, plus
@@ -64,11 +63,10 @@ impl Bar {
     pub fn new(g: &Gfx, w: f32, h: f32, scale: f32) -> windows::core::Result<Bar> {
         let f = |n, s: f32, b| g.font(n, s * scale, b);
         let ui = w!("Segoe UI Variable Text");
-        Ok(Bar { w, h, scale, spots: vec![], hover: None, gap: (w / 2.0, w / 2.0), light: false, app: String::new(),
-            text: f(ui, 13.5, false)?, bold: f(ui, 13.5, true)?, sym: f(w!("Segoe Fluent Icons"), 15.0, false)?, bolt: f(w!("Segoe Fluent Icons"), 9.0, false)?, pics: HashMap::new() })
+        Ok(Bar { w, h, scale, spots: vec![], hover: None, notch: None, light: false,
+            text: f(ui, 13.5, false)?, sym: f(w!("Segoe Fluent Icons"), 15.0, false)?, bolt: f(w!("Segoe Fluent Icons"), 9.0, false)?, pics: HashMap::new() })
     }
     pub fn at(&self, x: f32) -> Option<Spot> { self.spots.iter().find(|s| x >= s.0 && x < s.1).map(|s| s.2) }
-    pub fn left(&self, s: Spot) -> f32 { self.spots.iter().find(|i| i.2 == s).map_or(0.0, |i| i.0) }
 
     pub fn draw(&mut self, g: &Gfx, s: &Status, tray: &Tray, stats: bool) {
         let (k, h, y) = (self.scale, self.h, self.h / 2.0);
@@ -76,28 +74,16 @@ impl Bar {
         g.round_rect(rect(0.0, 0.0, self.w, h), 0.0, tint, None);
         let mut spots = vec![];
 
-        // Left: whole titles only, as many as fit before the notch.
-        let mut x = 10.0 * k;
-        let mut titles = vec![];
-        for n in 0..menus::TITLES {
-            let t = match n { 0 => "", 1 => self.app.as_str(), _ => menus::NAMES[n - 2] };
-            let f = if n == 1 { &self.bold } else { &self.text };
-            let wide = if n == 0 { 36.0 * k } else { g.text_width(t, f) + 20.0 * k };
-            if x + wide > self.gap.0 { break; }
-            titles.push((x, x + wide, n, t.to_string()));
-            spots.push((x, x + wide, Spot::Title(n)));
-            x += wide;
-        }
-
-        // Right, from the edge inwards.
+        // From the right edge inwards.
         let mut r = self.w - 8.0 * k;
         let mut take = |w: f32, sp: Spot, spots: &mut Vec<_>| { let at = (r - w, r); spots.push((at.0, at.1, sp)); r = at.0; at };
+        let logo_at = take(38.0 * k, Spot::Power, &mut spots);
         let c = clock();
-        let time = take(g.text_width(&c, &self.text) + 18.0 * k, Spot::Clock, &mut spots);
-        let ctl = take(34.0 * k, Spot::Status, &mut spots);
-        let bat = s.battery.map(|b| { let t = format!("{}%", b.0); let w = g.text_width(&t, &self.text); (b, w, t, take(w + 48.0 * k, Spot::Status, &mut spots)) });
+        let time = self.notch.is_none().then(|| take(g.text_width(&c, &self.text) + 18.0 * k, Spot::Clock, &mut spots));
+        let ctl = take(34.0 * k, Spot::Controls, &mut spots);
+        let bat = s.battery.map(|b| { let t = format!("{}%", b.0); let w = g.text_width(&t, &self.text); (b, w, t, take(w + 48.0 * k, Spot::Battery, &mut spots)) });
         let vol = take(32.0 * k, Spot::Volume, &mut spots);
-        let net = take(32.0 * k, Spot::Status, &mut spots);
+        let net = take(32.0 * k, Spot::Net, &mut spots);
         self.pics.retain(|k, _| tray.icons.iter().any(|i| (i.hwnd, i.uid) == *k));
         let mut pics = vec![];
         for i in tray.icons.iter().rev().filter(|i| !i.hidden) {
@@ -107,22 +93,19 @@ impl Bar {
                 let own = inked(img, self.light);
                 if let Ok(b) = g.bitmap(own.as_ref().unwrap_or(img)) { self.pics.insert(id, (i.serial, self.light, b)); }
             }
-            if r - 30.0 * k < self.gap.1 { break; }
+            if r - 30.0 * k < self.notch.map_or(self.w * 0.4, |n| n.1) { break; }
             pics.push((r - 30.0 * k, id));
             spots.push((r - 30.0 * k, r, Spot::Tray(i.hwnd, i.uid)));
             r -= 30.0 * k;
         }
 
         for (a, b, sp) in &spots { if Some(*sp) == self.hover { g.round_rect(rect(*a, y - 13.0 * k, *b, y + 13.0 * k), 7.0 * k, pill, None); } }
-        for (a, b, n, t) in &titles {
-            if *n == 0 { logo(g, (a + b) / 2.0, y, k, ink); } else { g.text(t, if *n == 1 { &self.bold } else { &self.text }, rect(*a, 0.0, *b, h), ink); }
-        }
         if stats {
-            for t in [sys::speed(s.net), format!("CPU {}%", s.cpu)] {
-                let w = g.text_width(&t, &self.text) + 18.0 * k;
-                if r - w < self.gap.1 { break; }
-                g.text(&t, &self.text, rect(r - w, 0.0, r, h), ink);
-                r -= w;
+            let mut x = 14.0 * k;
+            for t in [format!("CPU {}%", s.cpu), sys::speed(s.net)] {
+                let w = g.text_width(&t, &self.text);
+                g.text(&t, &self.text, rect(x, 0.0, x + w, h), ink);
+                x += w + 18.0 * k;
             }
         }
         for (x, id) in pics { if let Some((_, _, b)) = self.pics.get(&id) { let e = 17.0 * k; let l = (x + (30.0 * k - e) / 2.0).round(); let t = ((h - e) / 2.0).round(); g.image(b, rect(l, t, l + e, t + e), 1.0); } }
@@ -135,7 +118,8 @@ impl Bar {
             self.battery(g, l + w + 5.0 * k, y, p, plugged, ink);
         }
         controls(g, (ctl.0 + ctl.1) / 2.0, y, k, ink);
-        g.text(&c, &self.text, rect(time.0, 0.0, time.1, h), ink);
+        if let Some(at) = time { g.text(&c, &self.text, rect(at.0, 0.0, at.1, h), ink); }
+        logo(g, (logo_at.0 + logo_at.1) / 2.0, y, k, ink);
         self.spots = spots;
     }
 

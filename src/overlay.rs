@@ -1,4 +1,4 @@
-//! Full-screen effects: the ring of desktops and the pouring window.
+//! Full-screen effects: the ring of desktops or windows, and the pouring window.
 use crate::{capture::{self, Img}, geom::{self, *}, gfx::*};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -7,8 +7,14 @@ use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView as Srv;
 
 pub enum Mode { Off, Ring(Ring), Pour(Pour) }
 
+/// A window in the ring. `rect` is where it sits on the desktop: l,t,r,b.
+pub struct Pane { pub win: isize, pub key: String, pub title: String, pub rect: [f32; 4], pub size: (f32, f32), pub tex: Option<Srv>, pub round: f32 }
+
+/// Holds desktops (`ids`), or windows (`panes`, front to back) when that is not empty.
 pub struct Ring {
-    pub ids: Vec<GUID>, pub home: usize, pub rot: f32, pub target: f32, since: Instant,
+    pub ids: Vec<GUID>, pub panes: Vec<Pane>, wall: Option<Srv>, /// Closed without choosing.
+    pub dropped: bool, /// Window that had the keyboard before.
+    pub before: isize, pub home: usize, pub rot: f32, pub target: f32, since: Instant,
     pub closing: Option<(Instant, f32, f32, usize)>, p: f32, pub drag: Option<(f32, f32, f32)>,
 }
 pub struct Pour { pub win: isize, pub open: bool, tex: Srv, size: (f32, f32), rect: [f32; 4], icon: [f32; 3], since: Instant }
@@ -29,7 +35,12 @@ impl Overlay {
 
     pub fn open_ring(&mut self, ids: Vec<GUID>, home: usize) {
         self.hide_at = None;
-        self.mode = Mode::Ring(Ring { ids, home, rot: home as f32, target: home as f32, since: Instant::now(), closing: None, p: 0.0, drag: None });
+        self.mode = Mode::Ring(Ring { ids, panes: vec![], wall: None, dropped: false, before: 0, home, rot: home as f32, target: home as f32, since: Instant::now(), closing: None, p: 0.0, drag: None });
+    }
+    /// Lift the windows off the desktop into a ring and turn to number `to`.
+    pub fn open_windows(&mut self, panes: Vec<Pane>, wall: Option<Srv>, before: isize, home: usize, to: f32) {
+        self.hide_at = None;
+        self.mode = Mode::Ring(Ring { ids: vec![], panes, wall, dropped: false, before, home, rot: home as f32, target: to, since: Instant::now(), closing: None, p: 0.0, drag: None });
     }
     pub fn pour(&mut self, g: &Gfx, win: isize, i: &Img, rect: [f32; 4], icon: [f32; 3], open: bool) -> bool {
         let Ok(tex) = g.texture(i) else { return false };
@@ -41,7 +52,8 @@ impl Overlay {
     /// Which desktop is at this pixel?
     pub fn pick(&self, x: f32, y: f32) -> Option<usize> {
         let Mode::Ring(r) = &self.mode else { return None };
-        geom::ring(r.ids.len(), r.rot, r.p, self.w / self.h).iter().rev().find(|q| geom::hit(q, x / self.w * 2.0 - 1.0, 1.0 - y / self.h * 2.0)).map(|q| q.index)
+        let v = if r.panes.is_empty() { geom::ring(r.ids.len(), r.rot, r.p, self.w / self.h) } else { r.lay(self.w, self.h) };
+        v.iter().rev().find(|q| geom::hit(q, x / self.w * 2.0 - 1.0, 1.0 - y / self.h * 2.0)).map(|q| q.index)
     }
 
     /// Advance and draw. Returns true on the frame an effect reaches its end.
@@ -58,11 +70,13 @@ impl Overlay {
                 let mut done = false;
                 match r.closing {
                     None => {
-                        r.p = ease_in_out(r.since.elapsed().as_secs_f32() / OPEN);
-                        r.rot = approach(r.rot, r.target, 11.0, dt);
+                        // Switching windows happens all day long, so it moves faster.
+                        let quick = !r.panes.is_empty();
+                        r.p = if quick { ease_out(r.since.elapsed().as_secs_f32() / 0.30) } else { ease_in_out(r.since.elapsed().as_secs_f32() / OPEN) };
+                        r.rot = approach(r.rot, r.target, if quick { 14.0 } else { 11.0 }, dt);
                     }
                     Some((at, p0, r0, _)) => {
-                        let t = at.elapsed().as_secs_f32() / CLOSE;
+                        let t = at.elapsed().as_secs_f32() / if r.panes.is_empty() { CLOSE } else { 0.28 };
                         r.rot = r0 + (r.target - r0) * ease_out(t * 1.35);
                         r.p = p0 * (1.0 - ease_in_out(t));
                         done = t >= 1.0;
@@ -70,6 +84,20 @@ impl Overlay {
                 }
                 let mut b: Vec<Batch> = vec![];
                 let full = [[-1.0, 1.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0], [1.0, -1.0, 0.0, 1.0], [-1.0, -1.0, 0.0, 1.0]];
+                if !r.panes.is_empty() {
+                    if let Some(t) = &r.wall { b.push((t.clone(), quad(full, false, [1.0, 0.0, 1.0, 1.0], 1.0))); }
+                    let a = if r.wall.is_some() { smooth(r.p) } else { 1.0 };
+                    if let Some(t) = &self.glass { b.push((t.clone(), quad(full, false, [a, 0.0, 1.0, 1.0], 0.62))); }
+                    let front = r.front();
+                    for q in r.lay(w, h) {
+                        let n = &r.panes[q.index];
+                        let Some(t) = &n.tex else { continue };
+                        let light = if q.index == front { 1.0 } else { 1.0 - 0.34 * r.p };
+                        b.push((t.clone(), quad(q.clip, false, [1.0, n.round + (n.size.0 * 0.014 + 8.0 - n.round) * r.p, n.size.0, n.size.1], light)));
+                    }
+                    let _ = g.draw_mesh(s, true, &b);
+                    return done;
+                }
                 if let Some(t) = &self.glass { b.push((t.clone(), quad(full, false, [1.0, 0.0, 1.0, 1.0], 0.86))); }
                 for q in geom::ring(r.ids.len(), r.rot, r.p, w / h) {
                     if let Some(t) = self.pics.get(&r.ids[q.index]) {
@@ -101,12 +129,32 @@ impl Overlay {
 }
 
 impl Ring {
+    pub fn len(&self) -> usize { self.ids.len().max(self.panes.len()) }
+    pub fn ready(&self) -> bool { self.p > 0.35 && self.closing.is_none() }
+    /// Choose number `to`. A minimised window flies to the place it will be restored to.
+    pub fn land(&mut self, to: usize, work: windows::Win32::Foundation::RECT) {
+        if self.closing.is_none() { if let Some(p) = self.panes.get_mut(to) { if let Some(r) = crate::sys::restored(p.win, work) { p.rect = r; } } }
+        self.close(to);
+    }
+    pub fn drop_it(&mut self) { if self.closing.is_none() { self.dropped = true; } let h = self.home; self.close(h); }
+    /// Where each window is drawn, far to near: between its place on the desktop and in the ring.
+    fn lay(&self, w: f32, h: f32) -> Vec<geom::Panel> {
+        let top = self.closing.map(|c| c.3);
+        let mut v: Vec<_> = geom::window_ring(self.panes.len(), self.rot, w / h).into_iter().map(|q| {
+            let n = &self.panes[q.index];
+            geom::Panel { clip: geom::between(n.rect, geom::fit(&q, n.size, (w, h)), self.p, w, h), ..q }
+        }).collect();
+        // Near the desktop, windows overlap the way they do there.
+        if self.p < 0.5 { v.sort_by_key(|q| std::cmp::Reverse(q.index)); }
+        if let Some(t) = top { v.sort_by_key(|q| q.index == t); }
+        v
+    }
     pub fn turn(&mut self, by: f32) { if self.closing.is_none() { self.target = (self.target + by).round(); } }
-    pub fn front(&self) -> usize { (self.target.round() as i64).rem_euclid(self.ids.len() as i64) as usize }
+    pub fn front(&self) -> usize { (self.target.round() as i64).rem_euclid(self.len() as i64) as usize }
     pub fn close(&mut self, to: usize) {
         if self.closing.is_some() { return; }
         self.drag = None;
-        self.target = nearest_turn(self.rot, to, self.ids.len());
+        self.target = nearest_turn(self.rot, to, self.len());
         self.closing = Some((Instant::now(), self.p, self.rot, to));
     }
 }

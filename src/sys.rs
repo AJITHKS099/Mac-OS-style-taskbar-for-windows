@@ -95,6 +95,29 @@ pub fn notch(sw: i32, sh: i32) -> Option<HWND> {
     })
 }
 
+/// Where a minimised window will come back.
+pub fn restored(h: isize, work: RECT) -> Option<[f32; 4]> {
+    unsafe {
+        let h = crate::apps::hwnd(h);
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if !IsIconic(h).as_bool() || GetWindowPlacement(h, &mut p).is_err() { return None; }
+        // Windows counts this rectangle from the corner of the work area.
+        let r = p.rcNormalPosition;
+        let r = if p.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 { work } else { RECT { left: r.left + work.left, top: r.top + work.top, right: r.right + work.left, bottom: r.bottom + work.top } };
+        Some([r.left as f32, r.top as f32, r.right as f32, r.bottom as f32])
+    }
+}
+
+/// Ask Dynamic Notch to open (or close) its controls. False if it is missing or too old to answer.
+pub fn notch_controls() -> bool {
+    unsafe {
+        let Ok(h) = FindWindowW(w!("DynamicIsland"), None) else { return false };
+        let mut r = 0usize;
+        SendMessageTimeoutW(h, RegisterWindowMessageW(w!("DynamicNotch.ShowControls")), WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, Some(&mut r));
+        r == 1
+    }
+}
+
 /// Is a game, video or slideshow covering the whole screen?
 pub fn fullscreen(sw: i32, sh: i32) -> bool {
     unsafe {
@@ -201,20 +224,22 @@ fn bin_filled() -> Option<bool> {
     }
 }
 
-pub fn power(p: crate::menus::Power) {
-    use crate::menus::Power::*;
+pub fn power(p: crate::power::Power) {
+    use crate::power::Power::*;
     use std::os::windows::process::CommandExt;
-    let run = |a: &[&str]| { let _ = std::process::Command::new("shutdown.exe").args(a).creation_flags(0x0800_0000).spawn(); };
-    let sure = |what: &str| unsafe {
-        MessageBoxW(None, &HSTRING::from(format!("Are you sure you want to {what}?")), w!("MacDock"), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDOK
-    };
+    let run = |how: &str| { let _ = std::process::Command::new("shutdown.exe").args([how, "/t", "0"]).creation_flags(0x0800_0000).spawn(); };
     match p {
-        Sleep => unsafe { SetSuspendState(false, false, false); },
         Lock => unsafe { let _ = windows::Win32::System::Shutdown::LockWorkStation(); },
-        // Without force, so apps can still ask to save.
-        Restart => if sure("restart") { run(&["/r", "/t", "0"]) },
-        ShutDown => if sure("shut down") { run(&["/s", "/t", "0"]) },
-        LogOut => if sure("log out") { run(&["/l"]) },
+        Sleep => unsafe {
+            let mut c = SYSTEM_POWER_CAPABILITIES::default();
+            // Newer laptops have no classic sleep; for them switching the screen off is what starts it.
+            if GetPwrCapabilities(&mut c) && !c.SystemS3 && c.AoAc {
+                if let Ok(h) = FindWindowW(w!("MacDockWnd"), None) { let _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_MONITORPOWER as usize), LPARAM(2)); }
+            } else { SetSuspendState(false, false, false); }
+        },
+        // Not forced, so apps can still ask to save.
+        Restart => run("/r"),
+        ShutDown => run("/s"),
     }
 }
 

@@ -106,6 +106,7 @@ impl Dock {
     /// The bin was filled or emptied, so its picture changed.
     pub fn renew_bin(&mut self) { apps::look_up(apps::BIN, icon_side(self.scale), self.found.0.clone()); self.pending += 1; }
     pub fn name(&self, key: &str) -> String { self.names.get(key).cloned().unwrap_or_else(|| apps::stem(key)) }
+    pub fn icon(&self, key: &str) -> Option<ID2D1Bitmap1> { self.icons.get(key)?.clone() }
     fn floor(&self) -> f32 { self.h - (LIFT + PAD) * self.scale }
 
     /// Which slot is at x; the last one is the Recycle Bin.

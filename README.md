@@ -23,6 +23,10 @@ Right-click an empty part of the top bar and choose **Settings**, or open `MacDo
 Updates come only from this repository's releases and must match the SHA-256 checksum GitHub lists.
 If a new version fails to start, the previous one is put back.
 
+## Window ring: Alt+Tab
+Hold Alt and press Tab to turn the ring of open windows (Shift+Tab goes back), let go to switch, Esc to
+cancel. Arrows, the mouse wheel and clicking work too. In full-screen games Windows' own Alt+Tab is used.
+
 ## Desktop ring: Ctrl+Alt+Tab
 | Do this | To |
 |---|---|
@@ -37,17 +41,17 @@ Drag to reorder. Right-click to keep an app in the dock or close it. Pinned apps
 other open apps, then the Recycle Bin.
 
 ## Top bar
-- Left: the logo menu (settings, Start menu, sleep, restart, lock), the app in front, and File, Edit,
-  View, Go, Window and Help menus. They press the usual Windows shortcuts in that app.
-- Right: tray icons, network, volume, battery and controls (open quick settings), and the date (opens
-  the calendar). Scroll on the bar to change the volume. CPU and network speed can be added in Settings.
-- Writing turns dark or light to suit the wallpaper. Next to
-  [Dynamic Notch](https://github.com/AJITHKS099/dynamic-notch) the bar takes the notch's height.
+- Tray icons, network, volume, battery and controls, and the Windows icon with Lock, Sleep, Restart and
+  Shut down. Scroll on the bar to change the volume.
+- Next to [Dynamic Notch](https://github.com/AJITHKS099/dynamic-notch) the bar takes the notch's height,
+  leaves the clock to it, and opens the notch's controls. Without a notch it shows the date and time
+  and opens Windows' quick settings.
+- Writing turns dark or light to suit the wallpaper. CPU and network speed can be added in Settings.
 
 ## Good to know
 - To quit, right-click an empty part of the top bar. The Windows taskbar comes back, also after a crash.
   If it is ever missing, run `MacDock.exe --restore`.
-- Windows keeps Ctrl+Alt+Tab for itself, so MacDock watches key presses to catch it. It stores nothing.
+- Windows keeps Alt+Tab and Ctrl+Alt+Tab for itself, so MacDock watches key presses to catch them. It stores nothing.
 - Only the main screen is covered.
 - Settings and pinned apps are kept in `%USERPROFILE%\.macdock`.
 

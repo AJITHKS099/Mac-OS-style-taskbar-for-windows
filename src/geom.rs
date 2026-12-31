@@ -62,18 +62,31 @@ pub struct Panel { pub index: usize, pub clip: [[f32; 4]; 4], pub depth: f32, pu
 /// view. `rot` is in desktops (1.0 = the next one is in front). Corners go TL, TR, BR, BL in clip
 /// space. Sorted far to near.
 pub fn ring(n: usize, rot: f32, p: f32, aspect: f32) -> Vec<Panel> {
-    let m = n.max(3) as f32;
-    let radius = aspect / 2.0 / (std::f32::consts::PI / m).tan() * 1.14;
+    place(n, rot, aspect, radius(n, aspect), p * 25f32.to_radians(), FOV_F / 2.0 + p * 0.80, 0.0)
+}
+fn radius(n: usize, aspect: f32) -> f32 { aspect / 2.0 / (std::f32::consts::PI / n.max(3) as f32).tan() * 1.14 }
+
+/// Ring for switching windows: the front one stands clear of the dock, the far ones look over it.
+pub fn window_ring(n: usize, rot: f32, aspect: f32) -> Vec<Panel> {
+    let r = radius(n, aspect);
+    // However many windows there are, the far side ends up equally high.
+    let tilt = (0.52 / r).min(0.40).asin();
+    let dist = FOV_F / 2.0 + 1.35;
+    // Height of the front window's middle without a lift; bring it a little below the centre.
+    let front = -r * tilt.sin() * FOV_F / (dist + r * (1.0 - tilt.cos()));
+    place(n, rot, aspect, r, tilt, dist, -0.17 - front)
+}
+
+fn place(n: usize, rot: f32, aspect: f32, radius: f32, tilt: f32, dist: f32, lift: f32) -> Vec<Panel> {
     let step = std::f32::consts::TAU / n.max(1) as f32;
-    let (ps, pc) = (p * 25f32.to_radians()).sin_cos();
-    let dist = FOV_F / 2.0 + p * 0.80;
+    let (ps, pc) = tilt.sin_cos();
     let mut v: Vec<Panel> = (0..n).map(|i| {
         let (s, c) = ((i as f32 - rot) * step).sin_cos();
         let corner = |u: f32, y: f32| {
             let (x, z) = (radius * s + u * aspect * c, -radius * c + u * aspect * s);
             let (y2, z2) = (y * pc + z * ps, -y * ps + z * pc);
             let w = z2 + radius + dist;
-            [x * FOV_F / aspect, y2 * FOV_F, 0.5 * w, w]
+            [x * FOV_F / aspect, y2 * FOV_F + lift * w, 0.5 * w, w]
         };
         let clip = [corner(-0.5, 0.5), corner(0.5, 0.5), corner(0.5, -0.5), corner(-0.5, -0.5)];
         let depth = clip.iter().map(|c| c[3]).sum::<f32>() / 4.0;
@@ -85,6 +98,30 @@ pub fn ring(n: usize, rot: f32, p: f32, aspect: f32) -> Vec<Panel> {
     }).collect();
     v.sort_by(|a, b| b.depth.total_cmp(&a.depth));
     v
+}
+
+/// Corners of a picture of this size inside a ring panel, keeping its shape; small windows stay
+/// smaller. Panels seen from behind are turned so the picture still reads left to right.
+pub fn fit(p: &Panel, size: (f32, f32), screen: (f32, f32)) -> [[f32; 4]; 4] {
+    let (sw, sh) = (size.0 / screen.0, size.1 / screen.1);
+    let k = (1.0 / sw.max(sh)).min(1.55) * 0.94;
+    let (u, v) = (sw * k, sh * k);
+    let c = if p.back { [p.clip[1], p.clip[0], p.clip[3], p.clip[2]] } else { p.clip };
+    let at = |x: f32, y: f32| std::array::from_fn(|i| { let (a, b) = (c[0][i] + (c[1][i] - c[0][i]) * x, c[3][i] + (c[2][i] - c[3][i]) * x); a + (b - a) * y });
+    let (l, r, t, b) = (0.5 - u / 2.0, 0.5 + u / 2.0, 0.5 - v / 2.0, 0.5 + v / 2.0);
+    [at(l, t), at(r, t), at(r, b), at(l, b)]
+}
+
+/// Corners part of the way (`p` 0 to 1) from a flat rectangle on the screen to a place in the ring.
+pub fn between(rect: [f32; 4], to: [[f32; 4]; 4], p: f32, w: f32, h: f32) -> [[f32; 4]; 4] {
+    let [l, t, r, b] = rect;
+    let from = [(l, t), (r, t), (r, b), (l, b)];
+    std::array::from_fn(|i| {
+        let (x, y) = (from[i].0 / w * 2.0 - 1.0, 1.0 - from[i].1 / h * 2.0);
+        let c = to[i];
+        let d = 1.0 + (c[3] - 1.0) * p;
+        [(x + (c[0] / c[3] - x) * p) * d, (y + (c[1] / c[3] - y) * p) * d, 0.5 * d, d]
+    })
 }
 
 /// Is the point (clip x,y) inside the panel?
@@ -165,6 +202,31 @@ mod tests {
         assert!(y(v.last().unwrap()) < y(&v[0]));
         assert!(v[0].back && hit(v.last().unwrap(), 0.0, y(v.last().unwrap())));
         assert!(!hit(v.last().unwrap(), 0.99, 0.99));
+    }
+    #[test] fn chosen_window_is_never_cut_off() {
+        for n in 1..25 { for rot in 0..n {
+            let v = window_ring(n, rot as f32, 1.6);
+            let q = v.last().unwrap();
+            assert_eq!(q.index, rot);
+            // The dock and the caption fill the lowest part, the bar the highest.
+            for c in q.clip { let (x, y) = (c[0] / c[3], c[1] / c[3]); assert!(x.abs() < 0.75 && y > -0.70 && y < 0.5, "{n}: {x} {y}"); }
+            for q in &v { for c in q.clip { assert!(c[3] > 0.1 && c[1] / c[3] < 0.9, "{n}: {}", c[1] / c[3]); } }
+        } }
+    }
+    #[test] fn windows_leave_from_where_they_are_and_keep_their_shape() {
+        let v = ring(5, 0.0, 1.0, 1.6);
+        for q in &v {
+            let f = fit(q, (800.0, 600.0), (1920.0, 1200.0));
+            let c = between([192.0, 120.0, 960.0, 600.0], f, 0.0, 1920.0, 1200.0);
+            near(c[0][0], -0.8); near(c[0][1], 0.8); near(c[2][0], 0.0); near(c[2][1], 0.0);
+            let c = between([0.0, 0.0, 9.0, 9.0], f, 1.0, 1920.0, 1200.0);
+            for i in 0..4 { near(c[i][0] / c[i][3], f[i][0] / f[i][3]); near(c[i][3], f[i][3]); }
+            // Never mirrored, front or back.
+            assert!(f[0][0] / f[0][3] < f[1][0] / f[1][3] || (f[0][0] / f[0][3] - f[1][0] / f[1][3]).abs() < 0.2);
+        }
+        let front = v.last().unwrap();
+        let f = fit(front, (1200.0, 1200.0), (1920.0, 1200.0));
+        assert!((f[1][0] - f[0][0]).abs() < (front.clip[1][0] - front.clip[0][0]).abs());
     }
     #[test] fn turn_takes_short_way_round() { near(nearest_turn(3.0, 0, 4), 4.0); near(nearest_turn(0.0, 3, 4), -1.0); near(nearest_turn(9.0, 1, 4), 9.0); }
 }
