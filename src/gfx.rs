@@ -237,6 +237,19 @@ impl Gfx {
         }
     }
 
+    /// Small triangle pointing down, its flat side centred on x at the height t.
+    pub fn pointer(&self, x: f32, t: f32, half: f32, h: f32, c: D2D1_COLOR_F) {
+        unsafe {
+            let Ok(f) = self.dc.GetFactory() else { return };
+            let Ok(p) = f.CreatePathGeometry() else { return };
+            let Ok(s) = p.Open() else { return };
+            s.BeginFigure(Vector2 { X: x - half, Y: t }, D2D1_FIGURE_BEGIN_FILLED);
+            for (a, b) in [(x + half, t), (x + 1.2, t + h), (x - 1.2, t + h)] { s.AddLine(Vector2 { X: a, Y: b }); }
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if s.Close().is_ok() { self.brush.SetColor(&c); self.dc.FillGeometry(&p, &self.brush, None); }
+        }
+    }
+
     pub fn image(&self, b: &ID2D1Bitmap1, r: D2D_RECT_F, alpha: f32) {
         unsafe { self.dc.DrawBitmap(b, Some(&r), alpha, D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR, None, None); }
     }

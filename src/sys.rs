@@ -83,9 +83,10 @@ pub fn minimise_animation(on: bool) -> bool {
     }
 }
 
-/// Does another always-on-top window (a "notch" app, say) sit where the clock would go?
-pub fn centre_taken(sw: i32, sh: i32) -> bool {
-    top_level().into_iter().any(|h| unsafe {
+/// Another always-on-top window at the middle of the top edge: a "notch" app, say.
+pub fn notch(sw: i32, sh: i32) -> Option<HWND> {
+    top_level().into_iter().find(|h| unsafe {
+        let h = *h;
         let mut r = RECT::default();
         let _ = GetWindowRect(h, &mut r);
         IsWindowVisible(h).as_bool() && pid(h) != GetCurrentProcessId() && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0
@@ -122,7 +123,8 @@ pub fn set_autostart(on: bool) {
 }
 
 #[derive(Default, Clone, PartialEq)]
-pub struct Status { pub cpu: u32, pub net: u64, pub link: Link, pub volume: u32, pub muted: bool, pub battery: Option<(u32, bool)> }
+pub struct Status { pub cpu: u32, pub net: u64, pub link: Link, pub volume: u32, pub muted: bool, pub battery: Option<(u32, bool)>, /// Something is in the Recycle Bin.
+    pub bin: bool }
 #[derive(Default, Clone, Copy, PartialEq)]
 pub enum Link { #[default] None, Wifi, Wired }
 
@@ -174,8 +176,13 @@ pub fn watch_status() -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver
     std::thread::spawn(move || {
         unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
         let (mut m, mut last) = (Meter::default(), None);
+        let (mut bin, mut n) = (false, 0u32);
         loop {
-            let s = m.read();
+            let mut s = m.read();
+            // Counting a big bin takes a while, so look less often.
+            if n % 4 == 0 { bin = bin_filled().unwrap_or(bin); }
+            n += 1;
+            s.bin = bin;
             if last.as_ref() != Some(&s) {
                 if out.send(s.clone()).is_err() { return; }
                 last = Some(s);
@@ -185,6 +192,37 @@ pub fn watch_status() -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver
         }
     });
     (poke, got)
+}
+
+fn bin_filled() -> Option<bool> {
+    unsafe {
+        let mut i = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+        SHQueryRecycleBinW(None, &mut i).ok().map(|_| i.i64NumItems > 0)
+    }
+}
+
+pub fn power(p: crate::menus::Power) {
+    use crate::menus::Power::*;
+    use std::os::windows::process::CommandExt;
+    let run = |a: &[&str]| { let _ = std::process::Command::new("shutdown.exe").args(a).creation_flags(0x0800_0000).spawn(); };
+    let sure = |what: &str| unsafe {
+        MessageBoxW(None, &HSTRING::from(format!("Are you sure you want to {what}?")), w!("MacDock"), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDOK
+    };
+    match p {
+        Sleep => unsafe { SetSuspendState(false, false, false); },
+        Lock => unsafe { let _ = windows::Win32::System::Shutdown::LockWorkStation(); },
+        // Without force, so apps can still ask to save.
+        Restart => if sure("restart") { run(&["/r", "/t", "0"]) },
+        ShutDown => if sure("shut down") { run(&["/s", "/t", "0"]) },
+        LogOut => if sure("log out") { run(&["/l"]) },
+    }
+}
+
+/// How bright the top of a wallpaper is, 0 to 1.
+pub fn brightness(path: &str, sw: i32, sh: i32) -> Option<f32> {
+    let i = crate::capture::cover(path, 96, (96 * sh / sw).max(24)).ok()?;
+    let px = &i.px[..(i.w * 3 * 4) as usize];
+    Some(px.chunks_exact(4).map(|p| (p[0] as f32 * 0.07 + p[1] as f32 * 0.72 + p[2] as f32 * 0.21) / 255.0).sum::<f32>() / (px.len() / 4) as f32)
 }
 
 fn volume() -> Result<IAudioEndpointVolume> {

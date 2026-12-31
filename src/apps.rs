@@ -15,6 +15,7 @@ use windows::Win32::UI::Shell::{PropertiesSystem::*, *};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// `key` is what launches the app: a lowercase exe path or shell:AppsFolder\<id>.
+pub const BIN: &str = "shell:RecycleBinFolder";
 #[derive(Clone)]
 pub struct Win { pub h: isize, pub key: String }
 
@@ -90,6 +91,7 @@ impl Apps {
 pub fn stem(key: &str) -> String { key.rsplit('\\').next().unwrap_or(key).trim_end_matches(".exe").to_string() }
 
 fn name(key: &str) -> String {
+    if key.ends_with("\\explorer.exe") { return "File Explorer".into(); } // it calls itself "Windows Explorer"
     unsafe {
         let stem = || stem(key);
         let Ok(i) = SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(key), None) else { return stem() };
@@ -116,10 +118,26 @@ pub fn look_up(key: &str, side: i32, out: std::sync::mpsc::Sender<(String, Strin
     });
 }
 
+/// The large icon is sometimes not ready and Windows sends a small one inside a big empty frame.
+/// Ask again a few times; if the app has nothing better, take the small one without its frame.
 fn icon(key: &str, side: i32) -> Option<Img> {
+    for wait in [0, 250, 700, 1500] {
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        match fetch(key, 256) { Some(i) if framed(&i) => {} Some(i) => return Some(tile(&i, side, key == BIN)), None => return None }
+    }
+    fetch(key, 48).map(|i| tile(&i, side, key == BIN))
+}
+fn framed(i: &Img) -> bool {
+    if i.w < 128 || i.h < 128 { return false; }
+    let near = |v: i32, m: i32| (v - m / 2).abs() <= m / 7;
+    let out = (0..i.h).flat_map(|y| (0..i.w).map(move |x| (x, y))).filter(|(x, y)| !(near(*x, i.w) && near(*y, i.h)) && i.px[((y * i.w + x) * 4 + 3) as usize] > 40).count();
+    out * 100 < (i.w * i.h * 5) as usize
+}
+
+fn fetch(key: &str, size: i32) -> Option<Img> {
     unsafe {
         let f: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(key), None).ok()?;
-        let b = f.GetImage(SIZE { cx: 256, cy: 256 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
+        let b = f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
         let mut m = BITMAP::default();
         GetObjectW(b.into(), size_of::<BITMAP>() as i32, Some(&mut m as *mut _ as _));
         let (w, h) = (m.bmWidth, m.bmHeight.abs());
@@ -129,14 +147,14 @@ fn icon(key: &str, side: i32) -> Option<Img> {
         let n = GetDIBits(dc, b, 0, h as u32, Some(px.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS);
         ReleaseDC(None, dc);
         let _ = DeleteObject(b.into());
-        (n > 0).then(|| tile(&Img { w, h, px }, side))
+        (n > 0).then_some(Img { w, h, px })
     }
 }
 
 /// Give every icon the same rounded-square shape, like the macOS dock: icons that already are a
-/// filled square get trimmed to it, anything else sits on a light tile.
+/// filled square get trimmed to it, anything else sits on a light tile, or a dark one if it is nearly white itself. `bare` icons get no tile.
 #[allow(non_snake_case)]
-fn tile(i: &Img, N: i32) -> Img {
+fn tile(i: &Img, N: i32, bare: bool) -> Img {
     let a = |x: i32, y: i32| i.px[((y * i.w + x) * 4 + 3) as usize];
     let (mut l, mut t, mut r, mut b, mut solid) = (i.w, i.h, 0, 0, 0);
     for y in 0..i.h { for x in 0..i.w { if a(x, y) > 40 {
@@ -145,7 +163,10 @@ fn tile(i: &Img, N: i32) -> Img {
     } } }
     if r <= l || b <= t { (l, t, r, b) = (0, 0, i.w, i.h); }
     let (w, h) = ((r - l) as f32, (b - t) as f32);
-    let full = solid as f32 / (w * h) > 0.90 && (w / h - 1.0).abs() < 0.08;
+    let full = bare || solid as f32 / (w * h) > 0.90 && (w / h - 1.0).abs() < 0.08;
+    let (mut pale, mut seen) = (0, 0);
+    for p in i.px.chunks_exact(4).filter(|p| p[3] > 128) { seen += 1; if p[..3].iter().all(|c| *c as u32 * 255 / p[3] as u32 > 205) { pale += 1; } }
+    let dark = pale * 100 > seen * 88;
     let side = if full { N as f32 } else { N as f32 * 0.74 };
     let s = side / w.max(h);
     let (ox, oy) = ((N as f32 - w * s) / 2.0, (N as f32 - h * s) / 2.0);
@@ -153,8 +174,8 @@ fn tile(i: &Img, N: i32) -> Img {
     for y in 0..N { for x in 0..N {
         let c = N as f32 / 2.0;
         let q = ((x as f32 + 0.5 - c).abs() / c).powi(5) + ((y as f32 + 0.5 - c).abs() / c).powi(5);
-        let mask = ((1.0 - q.powf(0.2)) * c + 0.5).clamp(0.0, 1.0);
-        let g = if full { 0.0 } else { 250.0 - 24.0 * y as f32 / N as f32 };
+        let mask = if bare { 1.0 } else { ((1.0 - q.powf(0.2)) * c + 0.5).clamp(0.0, 1.0) };
+        let g = if full { 0.0 } else if dark { 58.0 - 30.0 * y as f32 / N as f32 } else { 250.0 - 24.0 * y as f32 / N as f32 };
         let mut o = [g, g, g, if full { 0.0 } else { 255.0 }];
         // Average the source pixels that fall under this one.
         let (x0, y0) = ((x as f32 - ox) / s, (y as f32 - oy) / s);
@@ -204,5 +225,24 @@ fn link_target(p: &std::path::Path) -> Option<String> {
         l.GetPath(&mut b, std::ptr::null_mut::<WIN32_FIND_DATAW>(), 0).ok()?;
         let n = b.iter().position(|c| *c == 0)?;
         Some(String::from_utf16_lossy(&b[..n]).to_lowercase()).filter(|s| !s.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn square(from: i32, to: i32, c: [u8; 4]) -> Img {
+        let mut i = Img::solid(256, 256, [0; 4]);
+        for y in from..to { for x in from..to { let o = ((y * 256 + x) * 4) as usize; i.px[o..o + 4].copy_from_slice(&c); } }
+        i
+    }
+    #[test] fn small_icon_in_a_big_frame_is_noticed() {
+        let mut i = square(104, 152, [9, 9, 200, 255]);
+        for v in 0..256 { for (x, y) in [(v, 0), (v, 255), (0, v), (255, v)] { i.px[((y * 256 + x) * 4 + 3) as usize] = 90; } }
+        assert!(framed(&i)); assert!(!framed(&square(20, 236, [9, 9, 200, 255])));
+    }
+    #[test] fn white_icons_get_a_dark_tile_and_others_a_light_one() {
+        let edge = |c| { let t = tile(&{ let mut i = square(60, 196, c); for o in (0..i.px.len()).step_by(4 * 3) { i.px[o..o + 4].fill(0); } i }, 64, false); t.px[((32 * 64 + 4) * 4) as usize] };
+        assert!(edge([255; 4]) < 70); assert!(edge([20, 60, 220, 255]) > 200);
     }
 }

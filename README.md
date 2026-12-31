@@ -33,11 +33,16 @@ If a new version fails to start, the previous one is put back.
 
 ## Dock
 Click opens, focuses or minimises. Ctrl+click or middle-click opens another window.
-Drag to reorder. Right-click to keep an app in the dock or close it. The dots open the Start menu.
+Drag to reorder. Right-click to keep an app in the dock or close it. Pinned apps come first, then
+other open apps, then the Recycle Bin.
 
 ## Top bar
-CPU and network speed, clock (opens the calendar), tray icons, and network, volume and battery
-(open quick settings). Scroll on the bar to change the volume.
+- Left: the logo menu (settings, Start menu, sleep, restart, lock), the app in front, and File, Edit,
+  View, Go, Window and Help menus. They press the usual Windows shortcuts in that app.
+- Right: tray icons, network, volume, battery and controls (open quick settings), and the date (opens
+  the calendar). Scroll on the bar to change the volume. CPU and network speed can be added in Settings.
+- Writing turns dark or light to suit the wallpaper. Next to
+  [Dynamic Notch](https://github.com/AJITHKS099/dynamic-notch) the bar takes the notch's height.
 
 ## Good to know
 - To quit, right-click an empty part of the top bar. The Windows taskbar comes back, also after a crash.

@@ -11,22 +11,28 @@ pub fn approach(v: f32, target: f32, speed: f32, dt: f32) -> f32 { target + (v -
 
 /// Dock icon placement. Returns (left, size) per icon.
 /// `amount` 0..1 fades the magnification; the spot under the mouse never slides away from it.
-pub fn dock(n: usize, size: f32, gap: f32, max: f32, center: f32, mouse: f32, amount: f32) -> Vec<(f32, f32)> {
+/// `after` is the space following each icon, so groups can stand apart.
+pub fn dock(after: &[f32], size: f32, max: f32, center: f32, mouse: f32, amount: f32) -> Vec<(f32, f32)> {
+    let n = after.len();
     if n == 0 { return vec![]; }
-    let pitch = size + gap;
-    let left = center - (pitch * n as f32 - gap) / 2.0;
-    let range = pitch * 2.6;
-    let sizes: Vec<f32> = (0..n).map(|i| {
-        let d = ((mouse - (left + pitch * i as f32 + size / 2.0)) / range).abs().min(1.0);
+    let gap = after[n - 1];
+    let total = size * n as f32 + after[..n - 1].iter().sum::<f32>();
+    let left = center - total / 2.0;
+    let mut at = left;
+    let rest: Vec<f32> = after.iter().map(|g| { let l = at; at += size + g; l }).collect();
+    let range = (size + gap) * 2.6;
+    let sizes: Vec<f32> = rest.iter().map(|l| {
+        let d = ((mouse - (l + size / 2.0)) / range).abs().min(1.0);
         let c = (d * std::f32::consts::FRAC_PI_2).cos();
         size * (1.0 + (max - 1.0) * amount * c * c)
     }).collect();
     // Where is the mouse in the resting row, and where does that same spot land in the grown row?
-    let m = ((mouse - left) / pitch).clamp(0.0, n as f32);
-    let k = (m as usize).min(n - 1);
-    let grown: f32 = sizes[..k].iter().map(|s| s + gap).sum::<f32>() + (m - k as f32) * (sizes[k] + gap);
-    let mut x = left + m * pitch - grown;
-    sizes.iter().map(|&s| { let r = (x, s); x += s + gap; r }).collect()
+    let m = mouse.clamp(left, at);
+    let k = rest.iter().rposition(|l| *l <= m).unwrap_or(0);
+    let part = (m - rest[k]) / (size + after[k]);
+    let grown: f32 = (0..k).map(|i| sizes[i] + after[i]).sum::<f32>() + part * (sizes[k] + after[k]);
+    let mut x = m - grown;
+    sizes.iter().zip(after).map(|(&s, g)| { let r = (x, s); x += s + g; r }).collect()
 }
 
 /// One row of the pouring window: y, left, right, and position 0..1 down the picture.
@@ -100,26 +106,32 @@ mod tests {
     fn near(a: f32, b: f32) { assert!((a - b).abs() < 1e-3, "{a} vs {b}"); }
 
     #[test] fn dock_rests_centred_and_even() {
-        let d = dock(5, 50.0, 10.0, 1.8, 500.0, 0.0, 0.0);
+        let d = dock(&[10.0; 5], 50.0, 1.8, 500.0, 0.0, 0.0);
         near(d[0].0, 355.0); near(d[4].0 + d[4].1, 645.0);
         assert!(d.iter().all(|i| i.1 == 50.0));
     }
     #[test] fn dock_grows_most_under_mouse_and_icons_never_overlap() {
         for m in 300..700 {
-            let d = dock(7, 50.0, 10.0, 1.8, 500.0, m as f32, 1.0);
+            let d = dock(&[10.0; 7], 50.0, 1.8, 500.0, m as f32, 1.0);
             for w in d.windows(2) { near(w[0].0 + w[0].1 + 10.0, w[1].0); }
         }
-        let d = dock(5, 50.0, 10.0, 1.8, 500.0, 500.0, 1.0);
+        let d = dock(&[10.0; 5], 50.0, 1.8, 500.0, 500.0, 1.0);
         near(d[2].1, 90.0); near(d[1].1, d[3].1); assert!(d[1].1 > d[0].1);
     }
     #[test] fn dock_icon_stays_under_mouse() {
         for m in 356..644 {
-            let rest = dock(5, 50.0, 10.0, 1.8, 500.0, m as f32, 0.0);
-            let big = dock(5, 50.0, 10.0, 1.8, 500.0, m as f32, 1.0);
+            let rest = dock(&[10.0; 5], 50.0, 1.8, 500.0, m as f32, 0.0);
+            let big = dock(&[10.0; 5], 50.0, 1.8, 500.0, m as f32, 1.0);
             let at = |d: &Vec<(f32, f32)>| d.iter().rposition(|i| i.0 - 5.0 <= m as f32);
             assert!(at(&rest).unwrap().abs_diff(at(&big).unwrap()) <= 1);
         }
-        assert!(dock(0, 50.0, 10.0, 1.8, 500.0, 1.0, 1.0).is_empty());
+        assert!(dock(&[10.0; 0], 50.0, 1.8, 500.0, 1.0, 1.0).is_empty());
+    }
+    #[test] fn dock_groups_stand_apart_at_every_size() {
+        let after = [10.0, 30.0, 10.0, 10.0];
+        let d = dock(&after, 50.0, 1.5, 500.0, 0.0, 0.0);
+        near(d[0].0, 500.0 - 125.0); near(d[2].0 - d[1].0 - 50.0, 30.0);
+        for m in 300..700 { for w in dock(&after, 50.0, 1.5, 500.0, m as f32, 1.0).windows(2).enumerate() { near(w.1[0].0 + w.1[0].1 + after[w.0], w.1[1].0); } }
     }
     #[test] fn genie_starts_as_window_and_ends_in_icon() {
         let (w, i) = ([100.0, 50.0, 900.0, 650.0], [480.0, 520.0, 1000.0]);
