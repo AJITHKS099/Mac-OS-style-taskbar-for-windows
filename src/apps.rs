@@ -16,6 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// `key` is what launches the app: a lowercase exe path or shell:AppsFolder\<id>.
 pub const BIN: &str = "shell:RecycleBinFolder";
+/// The dock's own icons.
+pub const START: &str = "macdock:start"; pub const FIND: &str = "macdock:find";
 #[derive(Clone)]
 pub struct Win { pub h: isize, pub key: String }
 
@@ -53,6 +55,17 @@ pub fn is_app_window(h: HWND, mem: &Membership) -> bool {
         // Cloaked is normal on another desktop; otherwise it is a suspended Store app.
         if cloak != 0 && (cloak != DWM_CLOAKED_SHELL || mem.of(h).is_none() || mem.on_current(h)) { return false; }
         !matches!(class(h).as_str(), "Progman" | "WorkerW" | "Windows.UI.Core.CoreWindow")
+    }
+}
+
+/// Full path of the program a window belongs to, in lower case.
+pub fn exe(h: HWND) -> Option<String> {
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid(h)).ok()?;
+        let (mut b, mut n) = ([0u16; 1024], 1024u32);
+        let path = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n).ok().map(|_| String::from_utf16_lossy(&b[..n as usize]).to_lowercase());
+        let _ = CloseHandle(p);
+        path
     }
 }
 
@@ -121,12 +134,40 @@ pub fn look_up(key: &str, side: i32, out: std::sync::mpsc::Sender<(String, Strin
 /// The large icon is sometimes not ready and Windows sends a small one inside a big empty frame.
 /// Ask again a few times; if the app has nothing better, take the small one without its frame.
 fn icon(key: &str, side: i32) -> Option<Img> {
+    if key == START || key == FIND { return Some(tile(&emblem(key == START), side, false)); }
     for wait in [0, 250, 700, 1500] {
         std::thread::sleep(std::time::Duration::from_millis(wait));
         match fetch(key, 256) { Some(i) if framed(&i) => {} Some(i) => return Some(tile(&i, side, key == BIN)), None => return None }
     }
     fetch(key, 48).map(|i| tile(&i, side, key == BIN))
 }
+/// A file's icon as it is, without a tile.
+pub fn file_icon(path: &str, side: i32) -> Option<Img> { fetch(path, 64).map(|i| tile(&i, side, true)) }
+
+/// Draw the four Windows squares or a magnifying glass.
+fn emblem(start: bool) -> Img {
+    const N: i32 = 256;
+    let mut px = Vec::with_capacity((N * N * 4) as usize);
+    for y in 0..N { for x in 0..N {
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        // How far inside the shape this pixel is.
+        let d = if start {
+            let near = |v: f32| (v - 128.0).abs();
+            let (a, b) = (near(x), near(y));
+            (a - 9.0).min(b - 9.0).min(118.0 - a).min(118.0 - b)
+        } else {
+            let ring = 13.0 - ((x - 106.0).hypot(y - 106.0) - 80.0).abs();
+            let t = ((x + y - 332.0) / 2.0).clamp(0.0, 64.0);
+            ring.max(16.0 - (x - 166.0 - t).hypot(y - 166.0 - t))
+        };
+        let a = (d + 0.5).clamp(0.0, 1.0);
+        let c = if start { [212.0, 120.0, 0.0] } else { [74.0, 66.0, 62.0] };
+        for v in c { px.push((v * a) as u8); }
+        px.push((255.0 * a) as u8);
+    } }
+    Img { w: N, h: N, px }
+}
+
 /// Stand-in for a window that cannot be photographed: its icon on a dark card.
 pub fn card(key: &str) -> Img {
     let mut c = Img::solid(1200, 750, [38, 36, 36, 255]);
@@ -251,6 +292,9 @@ mod tests {
         let mut i = square(104, 152, [9, 9, 200, 255]);
         for v in 0..256 { for (x, y) in [(v, 0), (v, 255), (0, v), (255, v)] { i.px[((y * 256 + x) * 4 + 3) as usize] = 90; } }
         assert!(framed(&i)); assert!(!framed(&square(20, 236, [9, 9, 200, 255])));
+    }
+    #[test] fn own_icons_sit_on_a_light_tile() {
+        for k in [START, FIND] { let t = icon(k, 64).unwrap(); assert!(t.px[((32 * 64 + 4) * 4) as usize] > 200, "{k}"); assert!(t.px.chunks(4).any(|p| p[3] == 255 && p[2] < 90)); }
     }
     #[test] fn white_icons_get_a_dark_tile_and_others_a_light_one() {
         let edge = |c| { let t = tile(&{ let mut i = square(60, 196, c); for o in (0..i.px.len()).step_by(4 * 3) { i.px[o..o + 4].fill(0); } i }, 64, false); t.px[((32 * 64 + 4) * 4) as usize] };

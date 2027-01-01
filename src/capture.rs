@@ -104,7 +104,8 @@ pub fn cover(path: &str, w: i32, h: i32) -> Result<Img> {
         let sc = f.CreateBitmapScaler()?;
         sc.Initialize(&conv, sw as u32, sh as u32, WICBitmapInterpolationModeFant)?;
         let mut px = vec![0u8; (w * h * 4) as usize];
-        let rc = WICRect { X: (sw - w) / 2, Y: (sh - h) / 2, Width: w, Height: h };
+        // Windows cuts wide pictures evenly, but tall ones a third from the top and two thirds from the bottom.
+        let rc = WICRect { X: (sw - w) / 2, Y: (sh - h) / 3, Width: w, Height: h };
         sc.CopyPixels(&rc, w as u32 * 4, &mut px)?;
         for c in px.chunks_exact_mut(4) { c[3] = 255; }
         Ok(Img { w, h, px })

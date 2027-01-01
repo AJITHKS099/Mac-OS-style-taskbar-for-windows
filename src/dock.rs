@@ -15,10 +15,17 @@ pub struct Dock {
     pub scale: f32, pub w: f32, pub h: f32,
     pub mouse: Option<(f32, f32)>, pub amount: f32, mx: f32,
     names: HashMap<String, String>, pending: usize, pub drag: Option<Drag>, font: IDWriteTextFormat, shown: Vec<(f32, f32)>,
+    /// Lying over a window, where see-through would leave text showing behind the icons.
+    pub solid: bool,
 }
+/// What is at a place in the dock.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Slot { Start, Find, App(usize), Bin }
+/// Places before the apps: Start and Search.
+const LEAD: usize = 2;
 pub struct Drag { pub key: String, pub from: f32, pub moved: bool }
 
-pub const HEIGHT: f32 = 76.0; // reserved strip, in 96-dpi units
+pub const HEIGHT: f32 = 76.0; // its strip of the screen, in 96-dpi units
 const ICON: f32 = 42.0; const GAP: f32 = 12.0; const PAD: f32 = 12.5; const SIDE: f32 = 16.0; const LIFT: f32 = 5.0; const MAX: f32 = 1.5;
 /// Extra room around the line between two groups.
 const SPLIT: f32 = 18.0;
@@ -47,7 +54,7 @@ pub struct Early { items: Vec<Item>, found: (Sender<Found>, Receiver<Found>), ic
 fn icon_side(scale: f32) -> i32 { (ICON * MAX * scale).ceil() as i32 }
 pub fn early(scale: f32) -> Early {
     let mut e = Early { items: vec![], found: channel(), icons: HashMap::new() };
-    apps::look_up(apps::BIN, icon_side(scale), e.found.0.clone());
+    for k in [apps::BIN, apps::START, apps::FIND] { apps::look_up(k, icon_side(scale), e.found.0.clone()); }
     for k in apps::load_pins() {
         apps::look_up(&k, icon_side(scale), e.found.0.clone());
         e.icons.insert(k.clone(), None);
@@ -58,8 +65,8 @@ pub fn early(scale: f32) -> Early {
 
 impl Dock {
     pub fn new(g: &Gfx, e: Early, w: f32, h: f32, scale: f32) -> windows::core::Result<Dock> {
-        Ok(Dock { pending: e.items.len() + 1, items: e.items, icons: e.icons, found: e.found, scale, w, h, mouse: None, amount: 0.0, mx: w / 2.0, names: HashMap::new(), drag: None, 
-            font: g.font(windows::core::w!("Segoe UI Variable Text"), 13.0 * scale, false)?, shown: vec![] })
+        Ok(Dock { pending: e.items.len() + LEAD + 1, items: e.items, icons: e.icons, found: e.found, scale, w, h, mouse: None, amount: 0.0, mx: w / 2.0, names: HashMap::new(), drag: None, 
+            font: g.font(windows::core::w!("Segoe UI Variable Text"), 13.0 * scale, false)?, shown: vec![], solid: false })
     }
 
     /// Ask for missing icons and take in the ones that arrived. True when something new can be shown.
@@ -85,22 +92,22 @@ impl Dock {
     pub fn bounce(&mut self, key: &str) { if let Some(i) = self.items.iter_mut().find(|i| i.key == key) { i.bounce = Some(Instant::now()); } }
 
     fn sizes(&self) -> (f32, f32) {
-        let n = self.items.len() as f32 + 1.0;
-        let fit = (self.w * 0.86 / (((ICON + GAP) * n + 2.0 * SPLIT) * self.scale)).min(1.0);
+        let n = (self.items.len() + LEAD + 1) as f32;
+        let fit = (self.w * 0.86 / (((ICON + GAP) * n + 3.0 * SPLIT) * self.scale)).min(1.0);
         (ICON * self.scale * fit, GAP * self.scale * fit)
     }
     fn layout(&self, amount: f32) -> Vec<(f32, f32)> {
         let (s, g) = self.sizes();
-        let mut after = vec![g; self.items.len() + 1];
+        let mut after = vec![g; self.items.len() + LEAD + 1];
         for i in self.splits() { after[i - 1] += SPLIT * self.scale; }
         geom::dock(&after, s, MAX, self.w / 2.0, self.mx, amount)
     }
-    /// Slots that start a new group: open but unpinned apps, and the Recycle Bin.
+    /// Places that start a new group: the pinned apps, open but unpinned apps, and the Recycle Bin.
     fn splits(&self) -> Vec<usize> {
         let (n, p) = (self.items.len(), self.items.iter().take_while(|i| i.pinned).count());
-        let mut v = vec![];
-        if p > 0 && p < n { v.push(p); }
-        if n > 0 { v.push(n); }
+        let mut v = vec![LEAD];
+        if p > 0 && p < n { v.push(LEAD + p); }
+        if n > 0 { v.push(LEAD + n); }
         v
     }
     /// The bin was filled or emptied, so its picture changed.
@@ -109,16 +116,25 @@ impl Dock {
     pub fn icon(&self, key: &str) -> Option<ID2D1Bitmap1> { self.icons.get(key)?.clone() }
     fn floor(&self) -> f32 { self.h - (LIFT + PAD) * self.scale }
 
-    /// Which slot is at x; the last one is the Recycle Bin.
-    pub fn slot(&self, x: f32) -> Option<usize> {
+    pub fn slot(&self, x: f32) -> Option<Slot> {
+        Some(match self.place(x)? { 0 => Slot::Start, 1 => Slot::Find, n if n < self.items.len() + LEAD => Slot::App(n - LEAD), _ => Slot::Bin })
+    }
+    fn place(&self, x: f32) -> Option<usize> {
         let g = self.sizes().1 / 2.0;
         self.layout(self.amount).iter().position(|(l, s)| x >= l - g && x < l + s + g)
     }
     /// Resting centre and half width of an app's icon, for windows to pour into.
     pub fn target(&self, key: &str) -> Option<[f32; 3]> {
         let i = self.items.iter().position(|i| i.key == key)?;
-        let (l, s) = self.layout(self.amount)[i];
+        let (l, s) = self.layout(self.amount)[i + LEAD];
         Some([l + s * 0.2, l + s * 0.8, self.floor() - s * 0.6])
+    }
+
+    /// Is this spot on the dock as it is drawn, or on a grown icon?
+    pub fn on(&self, x: f32, y: f32) -> bool {
+        let (v, p, k) = (self.layout(self.amount), SIDE * self.scale, self.sizes().0);
+        let last = v[v.len() - 1];
+        x >= v[0].0 - p && x < last.0 + last.1 + p && y >= self.floor() - k * (1.0 + (MAX - 1.0) * self.amount) - PAD * self.scale && y < self.h + 1.0
     }
 
     /// Region that reacts to the mouse: l,t,r,b in window pixels.
@@ -157,13 +173,13 @@ impl Dock {
         let base = self.sizes().0;
         let last = v[v.len() - 1];
         let bar = rect(v[0].0 - SIDE * k, floor - base - p, last.0 + last.1 + SIDE * k, floor + p);
-        g.round_rect(bar, 23.0 * k, color(0.52, 0.52, 0.55, 0.36), Some(color(1.0, 1.0, 1.0, 0.26)));
+        g.round_rect(bar, 23.0 * k, if self.solid { color(0.17, 0.17, 0.19, 0.97) } else { color(0.52, 0.52, 0.55, 0.36) }, Some(color(1.0, 1.0, 1.0, 0.26)));
         for i in self.splits() {
             let x = ((v[i - 1].0 + v[i - 1].1 + v[i].0) / 2.0).round();
             g.round_rect(rect(x, floor - base, x + 1.2 * k, floor), 0.0, color(1.0, 1.0, 1.0, 0.38), None);
         }
         for (n, it) in self.items.iter().enumerate() {
-            let (l, s) = v[n];
+            let (l, s) = v[n + LEAD];
             let hop = it.bounce.map_or(0.0, |b| (b.elapsed().as_secs_f32() * std::f32::consts::PI / 0.42).sin().abs() * 20.0 * k);
             let r = rect(l, floor - s - hop, l + s, floor - hop);
             match self.icons.get(&it.key).and_then(|i| i.as_ref()) {
@@ -175,11 +191,10 @@ impl Dock {
             }
             if !it.wins.is_empty() { g.dot(l + s / 2.0, floor + p * 0.5, 1.9 * k, color(1.0, 1.0, 1.0, 0.92)); }
         }
-        let (l, s) = last;
-        if let Some(Some(b)) = self.icons.get(apps::BIN) { g.image(b, rect(l, floor - s, l + s, floor), 1.0); }
+        for (key, (l, s)) in [(apps::START, v[0]), (apps::FIND, v[1]), (apps::BIN, last)] { if let Some(Some(b)) = self.icons.get(key) { g.image(b, rect(l, floor - s, l + s, floor), 1.0); } }
         if let (Some((x, _)), true) = (self.mouse, self.amount > 0.35) {
-            if let Some(n) = self.slot(x) {
-                let t = self.items.get(n).map_or("Recycle Bin", |i| i.name.as_str());
+            if let Some(n) = self.place(x) {
+                let t = match n { 0 => "Start", 1 => "Search", _ => self.items.get(n - LEAD).map_or("Recycle Bin", |i| i.name.as_str()) };
                 let (l, s) = v[n];
                 let half = g.text_width(t, &self.font) / 2.0 + 13.0 * k;
                 let c = (l + s / 2.0).clamp(half, self.w - half);

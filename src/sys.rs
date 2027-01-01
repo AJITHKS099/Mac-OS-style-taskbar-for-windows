@@ -1,21 +1,18 @@
-//! Windows integration: hiding (and always restoring) the taskbar, reserving screen edges,
-//! status readings, start-with-Windows.
+//! Windows integration: hiding (and always restoring) the taskbar, giving windows its space,
+//! Recycle Bin, start-with-Windows.
 use crate::apps::{class, pid, top_level};
 use std::ffi::c_void;
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Media::Audio::{Endpoints::IAudioEndpointVolume, *};
-use windows::Win32::NetworkManagement::IpHelper::*;
-use windows::Win32::NetworkManagement::Ndis::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Power::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::Input::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// The real Windows taskbar (never our stand-in tray window).
+/// The Windows taskbar.
 pub fn taskbar() -> Option<HWND> {
     unsafe {
         let mut h = None;
@@ -39,7 +36,7 @@ pub fn watchdog(id: u32) {
     unsafe {
         if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, id) { WaitForSingleObject(p, INFINITE); }
         // After an update or a screen change a new dock is already in charge.
-        if FindWindowW(w!("MacDockWnd"), None).is_err() { show_taskbar(true); }
+        if FindWindowW(w!("MacDockWnd"), None).is_err() { make_room(false); crate::touch::take_over(false); show_taskbar(true); }
     }
 }
 
@@ -60,15 +57,101 @@ pub fn work_area() -> RECT {
     }
 }
 
-pub fn reserve(h: HWND, edge: u32, rc: RECT) {
+/// Even hidden, the Windows taskbar keeps its strip of the screen unless it is set to hide itself.
+/// The choice made in Windows is noted in a file, so it can be put back even after a crash.
+pub fn make_room(on: bool) {
     unsafe {
-        let mut d = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: h, uCallbackMessage: WM_APP + 9, uEdge: edge, rc, ..Default::default() };
-        SHAppBarMessage(ABM_NEW, &mut d);
-        SHAppBarMessage(ABM_SETPOS, &mut d);
+        let note = crate::prefs::folder().join("taskbar.txt");
+        let before: Option<u32> = std::fs::read_to_string(&note).ok().and_then(|s| s.trim().parse().ok());
+        let mut d = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: taskbar().unwrap_or_default(), ..Default::default() };
+        if on {
+            let was = before.unwrap_or_else(|| SHAppBarMessage(ABM_GETSTATE, &mut d) as u32);
+            let _ = std::fs::create_dir_all(crate::prefs::folder());
+            // Without the note it could not be undone, so then leave it alone.
+            if was & ABS_AUTOHIDE != 0 || std::fs::write(&note, was.to_string()).is_err() { return; }
+            d.lParam = LPARAM((was | ABS_AUTOHIDE) as isize);
+            SHAppBarMessage(ABM_SETSTATE, &mut d);
+        } else if let Some(was) = before {
+            d.lParam = LPARAM(was as isize);
+            SHAppBarMessage(ABM_SETSTATE, &mut d);
+            let _ = std::fs::remove_file(note);
+        }
     }
 }
-pub fn release(h: HWND) {
-    unsafe { SHAppBarMessage(ABM_REMOVE, &mut APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: h, ..Default::default() }); }
+
+/// Windows announces "Desktop 3" at the bottom after a switch, right on top of the dock. Hide that one label
+/// for a moment; it is a small Explorer window at the middle of the bottom edge.
+pub fn hush_label(sw: i32, sh: i32) {
+    let shell = taskbar().map(pid);
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(1300);
+    while std::time::Instant::now() < until {
+        let mut h = None;
+        // This kind of window is left out of the usual list, but can be looked up by its class.
+        while let Some(x) = unsafe { FindWindowExW(None, h, w!("XamlExplorerHostIslandWindow"), None) }.ok().filter(|h| !h.is_invalid()) {
+            let mut r = RECT::default();
+            let _ = unsafe { GetWindowRect(x, &mut r) };
+            let small = r.right - r.left < sw / 4 && r.bottom - r.top < sh / 6 && r.right > r.left;
+            if small && r.bottom >= sh - 4 && ((r.left + r.right) / 2 - sw / 2).abs() < 8 && Some(pid(x)) == shell && unsafe { IsWindowVisible(x) }.as_bool() { unsafe { let _ = ShowWindowAsync(x, SW_HIDE); } }
+            h = Some(x);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+}
+
+/// Ask Dynamic Notch to be a slit (1) or closed (2) for this many milliseconds. Older versions ignore it.
+pub fn tell_notch(how: usize, ms: isize) {
+    unsafe { if let Ok(h) = FindWindowW(w!("DynamicIsland"), None) { let _ = PostMessageW(Some(h), RegisterWindowMessageW(w!("DynamicNotch.Slit")), WPARAM(how), LPARAM(ms)); } }
+}
+
+/// Has a game or similar taken the pointer, by hiding it or keeping it inside its window?
+pub fn pointer_taken(sw: i32, sh: i32) -> bool {
+    unsafe {
+        let mut c = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        let mut r = RECT::default();
+        GetCursorInfo(&mut c).is_err() || c.flags.0 & CURSOR_SHOWING.0 == 0
+            || GetClipCursor(&mut r).is_ok() && (r.left > 0 || r.top > 0 || r.right < sw || r.bottom < sh)
+    }
+}
+
+/// Start or stop hearing how the mouse itself moves: at the screen's edge the pointer cannot show it.
+pub fn feel_mouse(h: HWND, on: bool) {
+    let d = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE }, hwndTarget: if on { h } else { HWND::default() } };
+    unsafe { let _ = RegisterRawInputDevices(&[d], size_of::<RAWINPUTDEVICE>() as u32); }
+}
+/// The movement in a WM_INPUT message.
+pub fn felt(l: LPARAM) -> Option<(i32, i32)> {
+    unsafe {
+        let (mut r, mut n) = (RAWINPUT::default(), size_of::<RAWINPUT>() as u32);
+        let got = GetRawInputData(HRAWINPUT(l.0 as _), RID_INPUT, Some(&mut r as *mut _ as _), &mut n, size_of::<RAWINPUTHEADER>() as u32);
+        if got == 0 || got == u32::MAX || r.header.dwType != 0 { return None; } // 0 = mouse
+        let m = r.data.mouse;
+        (m.usFlags.0 & 1 == 0).then_some((m.lLastX, m.lLastY)) // 1 = a position, not a movement
+    }
+}
+
+/// Text on the clipboard.
+pub fn pasted() -> Option<String> {
+    use windows::Win32::System::{DataExchange::*, Memory::*};
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let s = GetClipboardData(13).ok().and_then(|h| { // 13 = Unicode text
+            let (g, n) = (HGLOBAL(h.0), GlobalSize(HGLOBAL(h.0)) / 2);
+            let p = GlobalLock(g) as *const u16;
+            if p.is_null() { return None; }
+            // Enough for a search; the text ends at the first zero.
+            let t = std::slice::from_raw_parts(p, n.min(1000));
+            let s = String::from_utf16_lossy(&t[..t.iter().position(|c| *c == 0).unwrap_or(t.len())]);
+            let _ = GlobalUnlock(g);
+            Some(s)
+        });
+        let _ = CloseClipboard();
+        s
+    }
+}
+
+/// Is this the Start menu or its search?
+pub fn is_start(h: HWND) -> bool {
+    class(h) == "Windows.UI.Core.CoreWindow" && crate::apps::exe(h).is_some_and(|p| p.ends_with("\\searchhost.exe") || p.ends_with("\\startmenuexperiencehost.exe"))
 }
 
 /// Turn Windows' own minimise animation on or off for this session; returns the previous state.
@@ -108,16 +191,6 @@ pub fn restored(h: isize, work: RECT) -> Option<[f32; 4]> {
     }
 }
 
-/// Ask Dynamic Notch to open (or close) its controls. False if it is missing or too old to answer.
-pub fn notch_controls() -> bool {
-    unsafe {
-        let Ok(h) = FindWindowW(w!("DynamicIsland"), None) else { return false };
-        let mut r = 0usize;
-        SendMessageTimeoutW(h, RegisterWindowMessageW(w!("DynamicNotch.ShowControls")), WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, Some(&mut r));
-        r == 1
-    }
-}
-
 /// Is a game, video or slideshow covering the whole screen?
 pub fn fullscreen(sw: i32, sh: i32) -> bool {
     unsafe {
@@ -145,76 +218,23 @@ pub fn set_autostart(on: bool) {
     }
 }
 
-#[derive(Default, Clone, PartialEq)]
-pub struct Status { pub cpu: u32, pub net: u64, pub link: Link, pub volume: u32, pub muted: bool, pub battery: Option<(u32, bool)>, /// Something is in the Recycle Bin.
-    pub bin: bool }
-#[derive(Default, Clone, Copy, PartialEq)]
-pub enum Link { #[default] None, Wifi, Wired }
-
-#[derive(Default)]
-pub struct Meter { cpu: Option<(u64, u64)>, net: Option<(u64, std::time::Instant)> }
-
-impl Meter {
-    pub fn read(&mut self) -> Status {
-        let mut s = Status::default();
-        unsafe {
-            let ft = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
-            let (mut i, mut k, mut u) = Default::default();
-            if GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u)).is_ok() {
-                let (idle, all) = (ft(i), ft(k) + ft(u));
-                if let Some((i0, a0)) = self.cpu.replace((idle, all)) {
-                    let d = all.saturating_sub(a0).max(1);
-                    s.cpu = (100 * d.saturating_sub(idle.saturating_sub(i0)) / d) as u32;
-                }
-            }
-            let mut t: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
-            if GetIfTable2(&mut t).is_ok() {
-                let mut sum = 0;
-                for r in std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize) {
-                    // Real adapters only: filters and virtual switches would count traffic twice.
-                    if r.InterfaceAndOperStatusFlags._bitfield & 1 == 0 || r.OperStatus != IfOperStatusUp || r.MediaConnectState != MediaConnectStateConnected { continue; }
-                    match r.Type { 71 => s.link = Link::Wifi, 6 => if s.link == Link::None { s.link = Link::Wired }, _ => continue }
-                    sum += r.InOctets + r.OutOctets;
-                }
-                FreeMibTable(t as _);
-                let now = std::time::Instant::now();
-                if let Some((b, at)) = self.net.replace((sum, now)) {
-                    s.net = (sum.saturating_sub(b) as f64 / now.duration_since(at).as_secs_f64().max(0.1)) as u64;
-                }
-            }
-            if let Ok(v) = volume() {
-                s.volume = (v.GetMasterVolumeLevelScalar().unwrap_or(0.0) * 100.0).round() as u32;
-                s.muted = v.GetMute().is_ok_and(|m| m.as_bool());
-            }
-            let mut p = SYSTEM_POWER_STATUS::default();
-            if GetSystemPowerStatus(&mut p).is_ok() && p.BatteryLifePercent <= 100 && p.BatteryFlag & 128 == 0 { s.battery = Some((p.BatteryLifePercent as u32, p.ACLineStatus == 1)); }
-        }
-        s
-    }
-}
-
-/// Read the status regularly on a background thread: some of these calls take 10 ms or more.
-pub fn watch_status() -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<Status>) {
-    let ((poke, poked), (out, got)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+/// Watch on a background thread whether the Recycle Bin holds anything: counting a big one takes a while.
+pub fn watch_bin() -> std::sync::mpsc::Receiver<bool> {
+    let (out, got) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
-        let (mut m, mut last) = (Meter::default(), None);
-        let (mut bin, mut n) = (false, 0u32);
+        let mut last = false;
         loop {
-            let mut s = m.read();
-            // Counting a big bin takes a while, so look less often.
-            if n % 4 == 0 { bin = bin_filled().unwrap_or(bin); }
-            n += 1;
-            s.bin = bin;
-            if last.as_ref() != Some(&s) {
-                if out.send(s.clone()).is_err() { return; }
-                last = Some(s);
+            let now = bin_filled().unwrap_or(last);
+            if now != last {
+                if out.send(now).is_err() { return; }
+                last = now;
                 crate::wake();
             }
-            if poked.recv_timeout(std::time::Duration::from_secs(2)) == Err(std::sync::mpsc::RecvTimeoutError::Disconnected) { return; }
+            std::thread::sleep(std::time::Duration::from_secs(8));
         }
     });
-    (poke, got)
+    got
 }
 
 fn bin_filled() -> Option<bool> {
@@ -224,55 +244,7 @@ fn bin_filled() -> Option<bool> {
     }
 }
 
-pub fn power(p: crate::power::Power) {
-    use crate::power::Power::*;
-    use std::os::windows::process::CommandExt;
-    let run = |how: &str| { let _ = std::process::Command::new("shutdown.exe").args([how, "/t", "0"]).creation_flags(0x0800_0000).spawn(); };
-    match p {
-        Lock => unsafe { let _ = windows::Win32::System::Shutdown::LockWorkStation(); },
-        Sleep => unsafe {
-            let mut c = SYSTEM_POWER_CAPABILITIES::default();
-            // Newer laptops have no classic sleep; for them switching the screen off is what starts it.
-            if GetPwrCapabilities(&mut c) && !c.SystemS3 && c.AoAc {
-                if let Ok(h) = FindWindowW(w!("MacDockWnd"), None) { let _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_MONITORPOWER as usize), LPARAM(2)); }
-            } else { SetSuspendState(false, false, false); }
-        },
-        // Not forced, so apps can still ask to save.
-        Restart => run("/r"),
-        ShutDown => run("/s"),
-    }
-}
-
-/// How bright the top of a wallpaper is, 0 to 1.
-pub fn brightness(path: &str, sw: i32, sh: i32) -> Option<f32> {
-    let i = crate::capture::cover(path, 96, (96 * sh / sw).max(24)).ok()?;
-    let px = &i.px[..(i.w * 3 * 4) as usize];
-    Some(px.chunks_exact(4).map(|p| (p[0] as f32 * 0.07 + p[1] as f32 * 0.72 + p[2] as f32 * 0.21) / 255.0).sum::<f32>() / (px.len() / 4) as f32)
-}
-
-fn volume() -> Result<IAudioEndpointVolume> {
-    unsafe {
-        let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        e.GetDefaultAudioEndpoint(eRender, eMultimedia)?.Activate(CLSCTX_ALL, None)
-    }
-}
-pub fn nudge_volume(up: bool) {
-    unsafe { if let Ok(v) = volume() { let _ = if up { v.VolumeStepUp(std::ptr::null()) } else { v.VolumeStepDown(std::ptr::null()) }; } }
-}
-
-pub fn speed(b: u64) -> String {
-    match b { 0..=999 => format!("{b} B/s"), 1000..=999_949 => format!("{:.1} KB/s", b as f64 / 1e3), _ => format!("{:.1} MB/s", b as f64 / 1e6) }
-}
-
 /// Front-most window that belongs to the given desktop.
 pub fn first_on(mem: &crate::desktops::Membership, id: &GUID) -> Option<HWND> {
     top_level().into_iter().find(|h| crate::apps::is_app_window(*h, mem) && unsafe { !IsIconic(*h).as_bool() } && mem.of(*h) == Some(*id))
-}
-
-#[cfg(test)]
-mod tests {
-    #[test] fn speeds_read_naturally() {
-        assert_eq!(super::speed(74), "74 B/s"); assert_eq!(super::speed(1500), "1.5 KB/s");
-        assert_eq!(super::speed(999_949), "999.9 KB/s"); assert_eq!(super::speed(2_340_000), "2.3 MB/s");
-    }
 }

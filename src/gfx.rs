@@ -1,4 +1,4 @@
-//! One Direct3D device shared by everything. Direct2D draws the dock and top bar, a tiny textured
+//! One Direct3D device shared by everything. Direct2D draws the dock, a tiny textured
 //! mesh pipeline draws the ring and the pouring window. Each window is a transparent surface.
 use crate::capture::Img;
 use windows::core::*;
@@ -38,7 +38,7 @@ pub enum Kind { Draw, Clear, Solid }
 
 pub struct Surface {
     pub hwnd: HWND, pub w: i32, pub h: i32,
-    swap: IDXGISwapChain1, _target: IDCompositionTarget, _visual: IDCompositionVisual,
+    swap: IDXGISwapChain1, _target: IDCompositionTarget, visual: IDCompositionVisual,
     bmp: Option<ID2D1Bitmap1>, rtv: Option<ID3D11RenderTargetView>,
 }
 
@@ -120,8 +120,23 @@ impl Gfx {
                 dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, ..Default::default() }))?) } else { None };
             let mut rtv = None;
             if kind != Kind::Draw { self.d3d.CreateRenderTargetView(&back, None, Some(&mut rtv))?; }
-            Ok(Surface { hwnd, w, h, swap, _target: target, _visual: visual, bmp, rtv })
+            Ok(Surface { hwnd, w, h, swap, _target: target, visual, bmp, rtv })
         }
+    }
+
+    fn motion(&self, a: f32, b: f32, d: f32, out: bool) -> Result<IDCompositionAnimation> {
+        unsafe {
+            let m = self.dcomp.CreateAnimation()?;
+            for (t, c) in crate::geom::pieces(a, b, d, out) { m.AddCubic(t, c[0], c[1], c[2], c[3])?; }
+            m.End(d as f64, b)?;
+            Ok(m)
+        }
+    }
+    /// Slide the picture inside its window. Windows' compositor plays it, so it stays smooth whatever this app is doing.
+    pub fn slide(&self, s: &Surface, a: f32, b: f32, d: f32, out: bool) -> Result<()> { unsafe { s.visual.SetOffsetY(&self.motion(a, b, d, out)?)?; self.dcomp.Commit() } }
+    /// Fade the whole picture, played the same way.
+    pub fn fade(&self, s: &Surface, a: f32, b: f32, d: f32) -> Result<()> {
+        unsafe { let e = self.dcomp.CreateEffectGroup()?; e.SetOpacity(&self.motion(a, b, d, false)?)?; s.visual.SetEffect(&e)?; self.dcomp.Commit() }
     }
 
     /// Clear, draw with Direct2D, show.

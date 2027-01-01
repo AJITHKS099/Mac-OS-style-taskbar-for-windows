@@ -9,6 +9,35 @@ pub fn smooth(t: f32) -> f32 { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t
 /// Frame-rate independent approach to a target.
 pub fn approach(v: f32, target: f32, speed: f32, dt: f32) -> f32 { target + (v - target) * (-speed * dt).exp() }
 
+/// A movement as cubic pieces (start time, c0..c3), the form the compositor plays by itself.
+/// The same curves as `ease_out` and `ease_in_out`, from `a` to `b` in `d` seconds.
+pub fn pieces(a: f32, b: f32, d: f32, out: bool) -> Vec<(f64, [f32; 4])> {
+    let v = b - a;
+    if out { vec![(0.0, [a, 3.0 * v / d, -3.0 * v / (d * d), v / (d * d * d)])] }
+    else { vec![(0.0, [a, 0.0, 0.0, 4.0 * v / (d * d * d)]), (d as f64 / 2.0, [a + v / 2.0, 3.0 * v / d, -6.0 * v / (d * d), 4.0 * v / (d * d * d)])] }
+}
+
+/// Notices the pointer being pushed down against the bottom edge, as opposed to resting there.
+#[derive(Default)]
+pub struct Pull { since: f32, last: Option<f32> }
+/// How long to keep pushing, and the longest pause that still counts as one push, in seconds.
+pub const PUSH: f32 = 0.2; const PAUSE: f32 = 0.15;
+impl Pull {
+    /// The mouse moved by (dx, dy) at time `t`; true once it has been pushed down long enough.
+    pub fn add(&mut self, dx: i32, dy: i32, t: f32) -> bool {
+        if dy < 0 { self.last = None; return false; }
+        // Sliding along the edge is not pushing.
+        if dy == 0 || dy * 2 < dx.abs() { return false; }
+        if self.last.is_none_or(|l| t - l > PAUSE) { self.since = t; }
+        self.last = Some(t);
+        t - self.since >= PUSH
+    }
+}
+
+/// Does a window [left, top, right, bottom] end at the bottom edge, above the dock's place `l..r`?
+/// Snapped windows end exactly there; one merely dragged partly off the screen does not count.
+pub fn fills(w: [i32; 4], l: i32, r: i32, sh: i32) -> bool { w[0] < r && w[2] > l && ((w[3] - sh).abs() <= 2 || w[1] <= 0 && w[3] >= sh) }
+
 /// Dock icon placement. Returns (left, size) per icon.
 /// `amount` 0..1 fades the magnification; the spot under the mouse never slides away from it.
 /// `after` is the space following each icon, so groups can stand apart.
@@ -203,12 +232,33 @@ mod tests {
         assert!(v[0].back && hit(v.last().unwrap(), 0.0, y(v.last().unwrap())));
         assert!(!hit(v.last().unwrap(), 0.99, 0.99));
     }
+    #[test] fn compositor_plays_the_same_curves() {
+        for out in [true, false] { let p = pieces(20.0, -80.0, 0.4, out); for i in 0..=40 {
+            let t = i as f32 / 100.0;
+            let (s, c) = p.iter().rev().find(|p| p.0 as f32 <= t + 1e-6).unwrap();
+            let x = t - *s as f32;
+            let e = if out { ease_out(t / 0.4) } else { ease_in_out(t / 0.4) };
+            assert!((c[0] + x * (c[1] + x * (c[2] + x * c[3])) - (20.0 - 100.0 * e)).abs() < 0.01, "{out} {t}");
+        } }
+    }
+    #[test] fn only_a_steady_push_down_counts() {
+        let run = |f: &dyn Fn(i32) -> (i32, i32), ms: i32| { let mut p = Pull::default(); (0..100).map(|i| { let (x, y) = f(i); p.add(x, y, (i * ms) as f32 / 1000.0) }).position(|b| b) };
+        assert_eq!(run(&|_| (1, 4), 10), Some(20)); // a fifth of a second
+        assert_eq!(run(&|_| (0, 0), 10), None); assert_eq!(run(&|_| (9, 1), 10), None); // resting, sliding along
+        assert_eq!(run(&|i| (0, if i % 15 == 14 { -1 } else { 3 }), 10), None); // up again in between
+        assert_eq!(run(&|_| (0, 5), 200), None); // separate nudges
+    }
+    #[test] fn dock_leaves_for_windows_that_reach_the_bottom() {
+        let f = |w| fills(w, 600, 1300, 1200);
+        assert!(f([0, 0, 1920, 1200])); assert!(f([0, 0, 960, 1200])); assert!(f([-8, -8, 1928, 1208])); assert!(f([960, 600, 1920, 1200]));
+        assert!(!f([100, 100, 1500, 1100])); assert!(!f([100, 700, 1500, 1500])); assert!(!f([0, 0, 500, 1200])); assert!(!f([0, 0, 1920, 600]));
+    }
     #[test] fn chosen_window_is_never_cut_off() {
         for n in 1..25 { for rot in 0..n {
             let v = window_ring(n, rot as f32, 1.6);
             let q = v.last().unwrap();
             assert_eq!(q.index, rot);
-            // The dock and the caption fill the lowest part, the bar the highest.
+            // The dock and the caption fill the lowest part, a notch the highest.
             for c in q.clip { let (x, y) = (c[0] / c[3], c[1] / c[3]); assert!(x.abs() < 0.75 && y > -0.70 && y < 0.5, "{n}: {x} {y}"); }
             for q in &v { for c in q.clip { assert!(c[3] > 0.1 && c[1] / c[3] < 0.9, "{n}: {}", c[1] / c[3]); } }
         } }

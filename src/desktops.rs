@@ -120,3 +120,17 @@ pub fn send_keys(keys: &[VIRTUAL_KEY]) {
     let v: Vec<INPUT> = keys.iter().map(|k| mk(*k, false)).chain(keys.iter().rev().map(|k| mk(*k, true))).collect();
     unsafe { SendInput(&v, size_of::<INPUT>() as i32); }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Looks at this computer without switching: cargo test -- --ignored --nocapture direct
+    #[test] #[ignore] fn direct() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        println!("desktops {:?}", list());
+        let m = match internal() { Ok(m) => m, Err(e) => { println!("manager: {e:?}"); return; } };
+        let mut n = 0;
+        println!("count {:?} {n}", unsafe { m.GetCount(&mut n) }); println!("n {n}");
+        println!("to the current one: {:?}", switch_direct(list().1));
+    }
+}

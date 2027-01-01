@@ -15,7 +15,11 @@ pub struct Ring {
     pub ids: Vec<GUID>, pub panes: Vec<Pane>, wall: Option<Srv>, /// Closed without choosing.
     pub dropped: bool, /// Window that had the keyboard before.
     pub before: isize, pub home: usize, pub rot: f32, pub target: f32, since: Instant,
-    pub closing: Option<(Instant, f32, f32, usize)>, p: f32, pub drag: Option<(f32, f32, f32)>,
+    pub closing: Option<(Instant, f32, f32, usize)>, p: f32, /// `p` when it opened; not 0 if it was caught while closing.
+    from: f32, /// Turned by a swipe: everything goes faster.
+    pub quick: bool, /// Where the ring was when the fingers took hold of it.
+    pub grab: Option<f32>, /// Let go: land here once the ring is open enough to be seen.
+    then: Option<usize>, pub drag: Option<(f32, f32, f32)>,
 }
 pub struct Pour { pub win: isize, pub open: bool, tex: Srv, size: (f32, f32), rect: [f32; 4], icon: [f32; 3], since: Instant }
 
@@ -35,12 +39,12 @@ impl Overlay {
 
     pub fn open_ring(&mut self, ids: Vec<GUID>, home: usize) {
         self.hide_at = None;
-        self.mode = Mode::Ring(Ring { ids, panes: vec![], wall: None, dropped: false, before: 0, home, rot: home as f32, target: home as f32, since: Instant::now(), closing: None, p: 0.0, drag: None });
+        self.mode = Mode::Ring(Ring { ids, panes: vec![], wall: None, dropped: false, before: 0, home, rot: home as f32, target: home as f32, since: Instant::now(), closing: None, p: 0.0, from: 0.0, quick: false, grab: None, then: None, drag: None });
     }
     /// Lift the windows off the desktop into a ring and turn to number `to`.
     pub fn open_windows(&mut self, panes: Vec<Pane>, wall: Option<Srv>, before: isize, home: usize, to: f32) {
         self.hide_at = None;
-        self.mode = Mode::Ring(Ring { ids: vec![], panes, wall, dropped: false, before, home, rot: home as f32, target: to, since: Instant::now(), closing: None, p: 0.0, drag: None });
+        self.mode = Mode::Ring(Ring { ids: vec![], panes, wall, dropped: false, before, home, rot: home as f32, target: to, since: Instant::now(), closing: None, p: 0.0, from: 0.0, quick: false, grab: None, then: None, drag: None });
     }
     pub fn pour(&mut self, g: &Gfx, win: isize, i: &Img, rect: [f32; 4], icon: [f32; 3], open: bool) -> bool {
         let Ok(tex) = g.texture(i) else { return false };
@@ -72,11 +76,12 @@ impl Overlay {
                     None => {
                         // Switching windows happens all day long, so it moves faster.
                         let quick = !r.panes.is_empty();
-                        r.p = if quick { ease_out(r.since.elapsed().as_secs_f32() / 0.30) } else { ease_in_out(r.since.elapsed().as_secs_f32() / OPEN) };
-                        r.rot = approach(r.rot, r.target, if quick { 14.0 } else { 11.0 }, dt);
+                        r.p = if quick { ease_out(r.since.elapsed().as_secs_f32() / 0.30) } else if r.quick { r.from + (1.0 - r.from) * ease_out(r.since.elapsed().as_secs_f32() / 0.42) } else { ease_in_out(r.since.elapsed().as_secs_f32() / OPEN) };
+                        r.rot = approach(r.rot, r.target, if quick { 14.0 } else if r.grab.is_some() { 24.0 } else { 11.0 }, dt);
+                        if let Some(to) = r.then.filter(|_| r.p > 0.7) { r.then = None; r.closing = Some((Instant::now(), r.p, r.rot, to)); }
                     }
                     Some((at, p0, r0, _)) => {
-                        let t = at.elapsed().as_secs_f32() / if r.panes.is_empty() { CLOSE } else { 0.28 };
+                        let t = at.elapsed().as_secs_f32() / if r.quick { 0.44 } else if r.panes.is_empty() { CLOSE } else { 0.28 };
                         r.rot = r0 + (r.target - r0) * ease_out(t * 1.35);
                         r.p = p0 * (1.0 - ease_in_out(t));
                         done = t >= 1.0;
@@ -150,6 +155,20 @@ impl Ring {
         v
     }
     pub fn turn(&mut self, by: f32) { if self.closing.is_none() { self.target = (self.target + by).round(); } }
+    /// Fingers take hold of the ring, also while it is still landing from the swipe before.
+    pub fn take(&mut self) {
+        if let Some((.., to)) = self.closing.take() { (self.home, self.from, self.since) = (to, self.p, Instant::now()); }
+        self.then = None;
+        self.quick = true;
+        self.target = self.target.round();
+        self.grab = Some(self.target);
+    }
+    /// The fingers let go `by` desktops further on.
+    pub fn fling(&mut self, by: f32) {
+        let Some(start) = self.grab.take() else { return };
+        self.target = start + by;
+        self.then = Some(self.front());
+    }
     pub fn front(&self) -> usize { (self.target.round() as i64).rem_euclid(self.len() as i64) as usize }
     pub fn close(&mut self, to: usize) {
         if self.closing.is_some() { return; }

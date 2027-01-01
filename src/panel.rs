@@ -3,10 +3,10 @@ use crate::{gfx::*, prefs::Prefs, sys, update::{State, VERSION}};
 use windows::core::w;
 use windows::Win32::Graphics::DirectWrite::*;
 
-pub const W: f32 = 460.0; pub const H: f32 = 406.0; pub const HEAD: f32 = 52.0;
+pub const W: f32 = 460.0; pub const H: f32 = 330.0; pub const HEAD: f32 = 52.0;
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Hit { Close, Autostart, AutoUpdate, Stats, Button }
-const ORDER: [Hit; 5] = [Hit::Autostart, Hit::AutoUpdate, Hit::Stats, Hit::Button, Hit::Close];
+pub enum Hit { Close, Autostart, AutoUpdate, Button }
+const ORDER: [Hit; 4] = [Hit::Autostart, Hit::AutoUpdate, Hit::Button, Hit::Close];
 
 pub struct Panel { pub surface: Surface, k: f32, pub hover: Option<Hit>, pub focus: Option<Hit>, big: IDWriteTextFormat, small: IDWriteTextFormat, mid: IDWriteTextFormat, sym: IDWriteTextFormat }
 
@@ -30,7 +30,7 @@ impl Panel {
         Ok(Panel { surface, k, hover: None, focus: None, big: left(14.0, true)?, small: left(12.0, false)?, mid: g.font(w!("Segoe UI Variable Text"), 12.5 * k, true)?, sym: g.font(w!("Segoe Fluent Icons"), 10.0 * k, false)? })
     }
     fn area(h: Hit) -> [f32; 4] {
-        match h { Hit::Close => [W - 44.0, 12.0, W - 16.0, 40.0], Hit::Autostart => [16.0, 58.0, W - 16.0, 126.0], Hit::AutoUpdate => [16.0, 134.0, W - 16.0, 202.0], Hit::Stats => [16.0, 210.0, W - 16.0, 278.0], Hit::Button => [W - 178.0, 316.0, W - 32.0, 350.0] }
+        match h { Hit::Close => [W - 44.0, 12.0, W - 16.0, 40.0], Hit::Autostart => [16.0, 58.0, W - 16.0, 126.0], Hit::AutoUpdate => [16.0, 134.0, W - 16.0, 202.0], Hit::Button => [W - 178.0, 240.0, W - 32.0, 274.0] }
     }
     pub fn at(&self, x: f32, y: f32) -> Option<Hit> {
         let (x, y) = (x / self.k, y / self.k);
@@ -56,7 +56,6 @@ impl Panel {
             for (h, on, title, sub) in [
                 (Hit::Autostart, sys::autostart(), "Start with Windows", "Open the dock when you sign in"),
                 (Hit::AutoUpdate, p.auto_update, "Update automatically", "Download and install new versions by itself"),
-                (Hit::Stats, p.stats, "Show CPU and network speed", "At the left end of the top bar"),
             ] {
                 let a = Self::area(h);
                 g.round_rect(r(a), 10.0 * k, if self.hover == Some(h) { lit } else { card }, None);
@@ -67,9 +66,9 @@ impl Panel {
                 g.dot((x + if on { 32.0 } else { 12.0 }) * k, y * k, 9.5 * k, white);
             }
             let (status, label, live) = wording(s);
-            g.round_rect(r([16.0, 286.0, W - 16.0, 380.0]), 10.0 * k, card, None);
-            g.text(&format!("Version {VERSION}"), &self.big, r([32.0, 314.0, 260.0, 336.0]), white);
-            g.text(&status, &self.small, r([32.0, if live && matches!(s, State::Failed(_)) { 354.0 } else { 336.0 }, W - 32.0, if matches!(s, State::Failed(_)) { 374.0 } else { 356.0 }]), if matches!(s, State::Failed(_)) { color(1.0, 0.62, 0.55, 1.0) } else { grey });
+            g.round_rect(r([16.0, 210.0, W - 16.0, 304.0]), 10.0 * k, card, None);
+            g.text(&format!("Version {VERSION}"), &self.big, r([32.0, 238.0, 260.0, 260.0]), white);
+            g.text(&status, &self.small, r([32.0, if live && matches!(s, State::Failed(_)) { 278.0 } else { 260.0 }, W - 32.0, if matches!(s, State::Failed(_)) { 298.0 } else { 280.0 }]), if matches!(s, State::Failed(_)) { color(1.0, 0.62, 0.55, 1.0) } else { grey });
             let main = matches!(s, State::Found(_) | State::Ready(_));
             let c = match (live, main, self.hover == Some(Hit::Button)) { (false, ..) => color(0.22, 0.22, 0.25, 1.0), (_, true, false) => blue, (_, true, true) => color(0.15, 0.53, 1.0, 1.0), (_, _, false) => color(0.29, 0.29, 0.33, 1.0), _ => color(0.35, 0.35, 0.40, 1.0) };
             g.round_rect(r(Self::area(Hit::Button)), 8.0 * k, c, None);
